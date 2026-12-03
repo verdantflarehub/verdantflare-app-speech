@@ -2,6 +2,8 @@
 import asyncio
 import base64
 import contextlib
+import os
+import time
 
 from . import __version__
 from .domain import (
@@ -133,6 +135,35 @@ class DashboardAPI:
         self.service = service
         self.store = service.store
         self.peers = service.peers
+        self._rt_cache: list[dict] | None = None
+        self._rt_until: float = 0.0
+        self._rt_refreshing: bool = False
+        raw_ttl = float(os.environ.get("SPEECH_RUNTIME_CACHE_TTL_SECONDS", "20"))
+        self._rt_ttl_seconds = max(15.0, min(30.0, raw_ttl))
+
+    async def _refresh_runtime_bg(self, p) -> None:
+        try:
+            fresh = await self.service.all_engines_runtime_info(p)
+            self._rt_cache = fresh
+            self._rt_until = time.monotonic() + self._rt_ttl_seconds
+        except Exception:
+            self._rt_until = time.monotonic() + 5.0
+        finally:
+            self._rt_refreshing = False
+
+    async def _get_all_engines_runtime_info(self, p) -> list[dict]:
+        now = time.monotonic()
+        if self._rt_cache is not None:
+            if now < self._rt_until:
+                return self._rt_cache
+            if not self._rt_refreshing:
+                self._rt_refreshing = True
+                asyncio.create_task(self._refresh_runtime_bg(p))
+            return self._rt_cache
+        fresh = await self.service.all_engines_runtime_info(p)
+        self._rt_cache = fresh
+        self._rt_until = time.monotonic() + self._rt_ttl_seconds
+        return fresh
 
     async def overview(self, p, *, include_nsfw=False):
         rows = await asyncio.to_thread(self.store.list_for_principal, p)
@@ -146,7 +177,7 @@ class DashboardAPI:
             )
             for r in rows
         ]
-        rts = await self.service.all_engines_runtime_info(p)
+        rts = await self._get_all_engines_runtime_info(p)
         rt = rts[0]
         kpis = {
             "total_tasks": len(summaries),
@@ -458,7 +489,7 @@ class DashboardAPI:
         return await self.task_detail(p, task_id, include_nsfw=True)
 
     async def models(self, p):
-        rts = await self.service.all_engines_runtime_info(p)
+        rts = await self._get_all_engines_runtime_info(p)
         rt = rts[0]
         return {
             "service_version": __version__,
@@ -468,7 +499,8 @@ class DashboardAPI:
         }
 
     async def mcp_status(self, p):
-        rt = await self.service.engine_runtime_info(p)
+        rts = await self._get_all_engines_runtime_info(p)
+        rt = rts[0]
         return {
             "service_version": __version__,
             "domain": "speech",

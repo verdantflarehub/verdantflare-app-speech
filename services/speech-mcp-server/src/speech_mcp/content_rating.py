@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
+import threading
 from typing import Any, Mapping
 import uuid
 
@@ -110,6 +111,19 @@ class _ClosingConnection(sqlite3.Connection):
             self.close()
 
 
+_RATING_INIT_GUARD = threading.Lock()
+_RATING_READY_PATHS: set[str] = set()
+_RATING_DDL_INIT_COUNT = 0
+
+
+def reset_ready_cache(db_path: Path | None = None) -> None:
+    with _RATING_INIT_GUARD:
+        if db_path is None:
+            _RATING_READY_PATHS.clear()
+        else:
+            _RATING_READY_PATHS.discard(str(db_path.resolve()))
+
+
 class ContentRatingStore:
     def __init__(self, db_path: Path, domain: str = "speech") -> None:
         self.db_path = db_path
@@ -127,9 +141,18 @@ class ContentRatingStore:
         return conn
 
     def ensure_ready(self) -> None:
-        with self._get_conn() as conn:
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.executescript(CONTENT_RATING_SCHEMA_SQL)
+        global _RATING_DDL_INIT_COUNT
+        key = str(self.db_path.resolve())
+        if key in _RATING_READY_PATHS and self.db_path.exists():
+            return
+        with _RATING_INIT_GUARD:
+            if key in _RATING_READY_PATHS and self.db_path.exists():
+                return
+            with self._get_conn() as conn:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.executescript(CONTENT_RATING_SCHEMA_SQL)
+            _RATING_READY_PATHS.add(key)
+            _RATING_DDL_INIT_COUNT += 1
 
     def _row_to_dict(self, row: sqlite3.Row | None) -> dict[str, Any]:
         if row is None:
