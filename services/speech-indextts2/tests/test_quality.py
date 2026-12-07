@@ -177,7 +177,7 @@ class LinearLoudnessNormalization(unittest.TestCase):
         return buf.getvalue()
 
     def test_version_bumped_to_0_1_10(self):
-        self.assertEqual(__version__, "0.1.10")
+        self.assertEqual(__version__, "0.1.11")
 
     def test_d01_high_loudness_attenuates_to_minus_16_lufs_without_compression(self):
         rate = 48000
