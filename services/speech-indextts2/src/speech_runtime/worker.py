@@ -2,6 +2,7 @@ import contextlib
 import gc
 import inspect
 import json
+import math
 import os
 import threading
 import time
@@ -12,6 +13,30 @@ from .audio import digest_file, editing_copy, inspect_wav, normalize_editing_wav
 from .domain import Failure, canonical
 from .gpu_guard import FencePersistenceError, StaleFenceError
 from .store import atomic_write
+
+
+EMOTION_LABELS = ("happy", "angry", "sad", "afraid", "disgusted", "melancholic", "surprised", "calm")
+
+
+def _ordered_emotion_scores(raw):
+    """Pinned QwenEmotion returns English labels with scores in [0, 1.2].
+
+    Reject malformed output before audio inference; never guess missing labels.
+    This guards transport/order, not semantic understanding of negation. Do not
+    remove negative words or silently force calm: use an explicit approved vector
+    when intent must be fixed. Weight regression must compare positive teaching,
+    negated fear and affirmative fear using the pinned model, then listen to the
+    same voice/text outputs on 5090. Offline stubs cannot certify those scores.
+    """
+    if not isinstance(raw, dict) or set(raw) != set(EMOTION_LABELS):
+        raise Failure("emotion_parser_invalid", 500)
+    values = []
+    for label in EMOTION_LABELS:
+        value = raw[label]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1.2:
+            raise Failure("emotion_parser_invalid", 500)
+        values.append(float(value))
+    return values
 
 
 def _normalize_resolved_vector(values):
@@ -63,7 +88,9 @@ class IndexEngine:
         elif "emotion_text" in inputs:
             with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), torch.inference_mode():
                 raw_dict = self.model.qwen_emo.inference(inputs["emotion_text"])
-                norm_vec = self.model.normalize_emo_vec(list(raw_dict.values()), apply_bias=True)
+                norm_vec = self.model.normalize_emo_vec(_ordered_emotion_scores(raw_dict), apply_bias=True)
+                if len(norm_vec) != len(EMOTION_LABELS) or any(not math.isfinite(float(x)) for x in norm_vec):
+                    raise Failure("emotion_parser_invalid", 500)
             resolved_emotion_vector = _normalize_resolved_vector(norm_vec)
             options["emo_vector"] = resolved_emotion_vector
         elif emo_reference is not None and "emotion_reference" in inputs:
