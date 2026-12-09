@@ -424,6 +424,9 @@ def applications(service, mcp_token, registry=None, start_worker=True):
                 result = {"isError": True, "structuredContent": data, "content": [{"type": "text", "text": canonical(data)}]}
             except Failure as error:
                 data = {"error": {"code": error.code, "retryable": error.retry}}
+                if getattr(error, "deprecated_alias", False):
+                    data["deprecated_alias"] = True
+                    data["canonical_tool"] = getattr(error, "canonical_tool", "")
                 result = {"isError": True, "structuredContent": data, "content": [{"type": "text", "text": canonical(data)}]}
             except Exception:
                 data = {"error": {"code": "service_unavailable", "retryable": True}}

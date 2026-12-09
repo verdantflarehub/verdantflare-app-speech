@@ -52,7 +52,17 @@ class Service:
         )
         self.gpu = gpu if gpu is not None else GpuCoordinator.from_environment()
         self.scheduler = scheduler if scheduler is not None else SchedulerLeaseClient.from_environment(store=store)
-        if getattr(self.scheduler, "enabled", False):
+        if os.environ.get("INDEXTTS2_OPERATOR_MCP_URL", "").strip():
+            # D4 operator forwarding active: speech-mcp no longer holds K8s Lease or deployments/scale
+            if hasattr(self.gpu, "disable_legacy_lease"):
+                self.gpu.disable_legacy_lease()
+            if hasattr(self.gpu, "enabled"):
+                self.gpu.enabled = False
+            if hasattr(self.gpu, "api"):
+                self.gpu.api = None
+            if hasattr(self.scheduler, "enabled"):
+                self.scheduler.enabled = False
+        elif getattr(self.scheduler, "enabled", False):
             if hasattr(self.gpu, "disable_legacy_lease"):
                 self.gpu.disable_legacy_lease()
             elif getattr(self.gpu, "enabled", False):
@@ -372,6 +382,80 @@ class Service:
             return self.cosyvoice3_deployment
         return getattr(self.gpu, "deployment", None)
 
+    def operator_mcp_for(self, engine: str = "indextts2") -> tuple[str, str, str]:
+        if engine == "cosyvoice3":
+            return (
+                os.environ.get("COSYVOICE3_OPERATOR_MCP_URL", "").strip(),
+                "cosyvoice3.synthesize",
+                "speech-cosyvoice3",
+            )
+        return (
+            os.environ.get("INDEXTTS2_OPERATOR_MCP_URL", "").strip(),
+            "indextts2.synthesize",
+            "speech-indextts2",
+        )
+
+    async def _forward_to_operator_mcp(
+        self,
+        operator_url: str,
+        canonical_tool: str,
+        operator_app_id: str,
+        args: dict,
+        p: dict | None,
+    ) -> dict:
+        import json
+        import urllib.error
+        import urllib.request
+
+        req_id = str((p or {}).get("request_id") or args.get("idempotency_key") or uuid.uuid4().hex)
+        rpc_payload = json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {
+                "name": canonical_tool,
+                "arguments": dict(args),
+            },
+        }).encode("utf-8")
+
+        headers = {"Content-Type": "application/json"}
+        if isinstance(p, dict):
+            if p.get("subject_id"):
+                headers["X-User-Id"] = str(p["subject_id"])
+            if p.get("organization_id"):
+                headers["X-Organization-Id"] = str(p["organization_id"])
+            if p.get("request_id"):
+                headers["X-Request-Id"] = str(p["request_id"])
+        if args.get("project_id"):
+            headers["X-Project-Id"] = str(args["project_id"])
+
+        def _post() -> tuple[int, dict]:
+            req = urllib.request.Request(operator_url, data=rpc_payload, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                raw = exc.read().decode("utf-8", errors="replace")
+                try:
+                    return exc.code, json.loads(raw)
+                except Exception:
+                    return exc.code, {"error": {"message": raw or "APP_STOPPED"}}
+
+        status_code, body = await asyncio.to_thread(_post)
+        if status_code >= 400 or "error" in body:
+            err_obj = body.get("error")
+            msg = (err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj or "")) or "operator_error"
+            code = "APP_STOPPED" if "APP_STOPPED" in msg else ("IDEMPOTENCY_CONFLICT" if "IDEMPOTENCY_CONFLICT" in msg else msg)
+            fail = Failure(code, status_code if status_code >= 400 else 409, False)
+            fail.deprecated_alias = True
+            fail.canonical_tool = canonical_tool
+            raise fail
+        res = dict(body.get("result") or {})
+        res["deprecated_alias"] = True
+        res["canonical_tool"] = canonical_tool
+        res["operator_app_id"] = operator_app_id
+        return res
+
     def runtime_for(self, engine: str = "indextts2"):
         if engine == "cosyvoice3":
             cosy_rt = getattr(self.peers, "cosyvoice3_runtime", None)
@@ -554,6 +638,10 @@ class Service:
             if action == "result" and row["status"] != "succeeded":
                 raise Failure("result_not_ready", 409)
             return public(row, filter_nsfw_outputs=self.active_ratings())
+        req_engine = args.get("engine") or "indextts2"
+        op_url, canonical_tool, op_app_id = self.operator_mcp_for(req_engine)
+        if op_url:
+            return await self._forward_to_operator_mcp(op_url, canonical_tool, op_app_id, args, p)
         prior = await asyncio.to_thread(self.store.existing, p, args)
         if prior:
             return public(prior, filter_nsfw_outputs=self.active_ratings())

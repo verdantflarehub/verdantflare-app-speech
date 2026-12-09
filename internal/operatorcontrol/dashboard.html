@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{TITLE}}</title>
+  <style>
+    :root {
+      --bg: #eef2ef; --panel: #ffffff; --subtle: #f4f7f4; --line: rgba(21,35,30,0.12);
+      --ink: #18241f; --muted: #647069; --accent: #087e60; --danger: #c95743;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--ink); font: 13px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; padding: 20px; }
+    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+    .title { font-size: 18px; font-weight: 700; }
+    .sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+    .tabs { display: inline-flex; gap: 4px; padding: 3px; background: var(--subtle); border: 1px solid var(--line); border-radius: 9px; }
+    .tab { border: 0; background: none; padding: 6px 14px; border-radius: 7px; font-weight: 600; cursor: pointer; }
+    .tab.active { background: var(--accent); color: #fff; }
+    .toolbar { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+    .input, .select, .btn { height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); font: inherit; }
+    .btn { cursor: pointer; }
+    .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .icon-btn { width: 30px; height: 30px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel); cursor: pointer; display: inline-grid; place-items: center; }
+    .icon-btn.danger { color: var(--danger); }
+    .strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
+    .card, .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+    .stack { display: flex; flex-direction: column; gap: 14px; }
+    .panel-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; margin-bottom: 10px; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); }
+    .right { text-align: right; }
+    .pager { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; color: var(--muted); font-size: 12px; }
+    .log-box { background: #0f1411; color: #dbe5de; padding: 12px; border-radius: 8px; max-height: 300px; overflow: auto; white-space: pre-wrap; font-size: 11.5px; }
+    .ab-stage { margin-bottom: 14px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <div>
+      <h1 class="title">{{TITLE}}</h1>
+      <p class="sub">{{SUBTITLE}}</p>
+    </div>
+    <div class="tabs" role="tablist" aria-label="视图切换">
+      <button type="button" class="tab active" id="tabTasks" onclick="switchTab('tasks')">任务列表</button>
+      <button type="button" class="tab" id="tabEngine" onclick="switchTab('engine')">引擎监控</button>
+    </div>
+  </header>
+
+  <section id="viewTasks">
+    <div class="toolbar">
+      <input id="qInput" class="input" type="search" placeholder="搜索台词或任务号">
+      <select id="srcFilter" class="select">
+        <option value="all">全部来源</option>
+        <option value="ui">UI 试跑</option>
+        <option value="mcp">MCP 调用</option>
+      </select>
+      <button type="button" class="btn" onclick="loadTasks()">刷新</button>
+      <button type="button" class="btn primary">+ 新建任务</button>
+    </div>
+    <div class="panel ab-stage">
+      <div class="panel-head">
+        <span>双轨音频对比试听</span>
+        <div class="tabs">
+          <button type="button" class="tab" id="abRef">参考干声 (A)</button>
+          <button type="button" class="tab active" id="abOut">合成结果 (B)</button>
+        </div>
+      </div>
+      <div class="sub">选择已完成语音任务即可同步对比参考音色与合成音频。</div>
+    </div>
+    <div id="taskGrid" class="grid"></div>
+  </section>
+
+  <section id="viewEngine" hidden>
+    <div class="strip">
+      <div class="card"><div>推理工作负载</div><strong id="sumReplicas">0 / 0</strong><div class="sub">控制面 1/1 · 常驻在线</div></div>
+      <div class="card"><div>GPU 租约</div><strong id="sumLease">空闲</strong><div class="sub">按任务受控申请</div></div>
+      <div class="card"><div>空闲自动缩零</div><strong id="sumIdle">已启用</strong><div class="sub">空闲自动释放显存</div></div>
+    </div>
+    <div class="stack">
+      <div class="panel">
+        <div class="panel-head">
+          <span>工作负载</span>
+          <button type="button" class="icon-btn" title="刷新" aria-label="刷新" onclick="loadEngine()">↻</button>
+        </div>
+        <table>
+          <thead>
+            <tr><th>名称</th><th>状态</th><th>资源</th><th>运行时长</th><th class="right">操作</th></tr>
+          </thead>
+          <tbody id="workloadBody"></tbody>
+        </table>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span>最近事件</span><span id="eventTotal" class="sub">0 / 50</span></div>
+        <div id="eventRows"></div>
+        <div class="pager">
+          <span id="eventPageInfo">第 1 / 1 页 · 每页 10 条</span>
+          <div>
+            <button type="button" class="btn" onclick="stepEvents(-1)">上一页</button>
+            <button type="button" class="btn" onclick="stepEvents(1)">下一页</button>
+          </div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-head">
+          <span>日志</span>
+          <select id="logContainer" class="select" onchange="loadLogs()">
+            <option value="control">{{APP_ID}}-control</option>
+            <option value="engine">{{APP_ID}}</option>
+          </select>
+        </div>
+        <pre id="logBox" class="log-box">暂无日志</pre>
+      </div>
+    </div>
+  </section>
+  <script>
+    let allEvents = [], eventPage = 1;
+    function switchTab(tab) {
+      document.getElementById('viewTasks').hidden = tab !== 'tasks';
+      document.getElementById('viewEngine').hidden = tab !== 'engine';
+      document.getElementById('tabTasks').classList.toggle('active', tab === 'tasks');
+      document.getElementById('tabEngine').classList.toggle('active', tab === 'engine');
+    }
+    async function loadTasks() {
+      const r = await fetch('/api/v1/tasks');
+      if (!r.ok) return;
+      const d = await r.json();
+      document.getElementById('taskGrid').innerHTML = (d.items || []).map(t =>
+        `<article class="card"><div><strong>${t.taskId}</strong></div><div class="sub">${t.source === 'mcp' ? 'MCP 调用' : 'UI 试跑'} · ${t.status}</div></article>`
+      ).join('') || '<div class="sub">暂无任务记录</div>';
+    }
+    function renderEvents() {
+      const capped = allEvents.slice(0, 50);
+      const pages = Math.max(1, Math.ceil(capped.length / 10));
+      eventPage = Math.min(Math.max(1, eventPage), pages);
+      document.getElementById('eventTotal').textContent = `${capped.length} / 50`;
+      document.getElementById('eventPageInfo').textContent = `第 ${eventPage} / ${pages} 页 · 每页 10 条`;
+    }
+    function stepEvents(d) { eventPage += d; renderEvents(); }
+    async function loadEngine() {}
+    async function loadLogs() {}
+  </script>
+</body>
+</html>
