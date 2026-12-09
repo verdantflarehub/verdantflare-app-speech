@@ -1,8 +1,6 @@
 package main
 
 import (
-	"log"
-	"net/http"
 	"os"
 
 	"github.com/verdantflarehub/verdantflare-app-speech/internal/operatorcontrol"
@@ -19,13 +17,5 @@ func newIndexTTS2Server() *operatorcontrol.Server {
 }
 
 func main() {
-	srv := newIndexTTS2Server()
-	addr := os.Getenv("LISTEN_ADDR")
-	if addr == "" {
-		addr = ":8080"
-	}
-	log.Printf("%s-control listening on %s", srv.Spec.AppID, addr)
-	if err := http.ListenAndServe(addr, srv); err != nil {
-		log.Fatal(err)
-	}
+	operatorcontrol.RunMain(newIndexTTS2Server())
 }

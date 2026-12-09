@@ -51,10 +51,30 @@ type ToolSpec struct {
 
 type OperatorSpec struct {
 	AppID       string
+	AppVersion  string
+	ServiceName string
 	DisplayName string
 	Subtitle    string
 	GPUCount    int
 	Tool        ToolSpec
+	Tools       []ToolSpec
+}
+
+func (s OperatorSpec) EffectiveServiceName() string {
+	if strings.TrimSpace(s.ServiceName) != "" {
+		return strings.TrimSpace(s.ServiceName)
+	}
+	return strings.TrimSpace(s.AppID) + "-control"
+}
+
+func (s OperatorSpec) EffectiveTools() []ToolSpec {
+	if len(s.Tools) > 0 {
+		return s.Tools
+	}
+	if strings.TrimSpace(s.Tool.Name) != "" {
+		return []ToolSpec{s.Tool}
+	}
+	return nil
 }
 
 type TaskRecord struct {
@@ -88,11 +108,14 @@ type LeaseClient interface {
 }
 
 type Server struct {
-	Spec      OperatorSpec
-	Runtime   RuntimeForwarder
-	Leases    LeaseClient
-	IsStopped func(ctx context.Context) bool
-	Execute   func(ctx context.Context, task TaskRecord, lease *LeaseGrant) (map[string]any, error)
+	Spec        OperatorSpec
+	AppVersion  string
+	StudioToken string
+	Store       TaskStore
+	Runtime     RuntimeForwarder
+	Leases      LeaseClient
+	IsStopped   func(ctx context.Context) bool
+	Execute     func(ctx context.Context, task TaskRecord, lease *LeaseGrant) (map[string]any, error)
 
 	mu    sync.Mutex
 	seq   int
@@ -102,6 +125,7 @@ type Server struct {
 func IndexTTS2Spec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "speech-indextts2",
+		AppVersion:  "0.1.1",
 		DisplayName: "IndexTTS2",
 		Subtitle:    "情感可控零样本中文台词合成算子应用，支持参考干声与合成结果双轨试听。",
 		GPUCount:    1,
@@ -135,6 +159,7 @@ func IndexTTS2Spec() OperatorSpec {
 func CosyVoice3Spec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "speech-cosyvoice3",
+		AppVersion:  "0.1.1",
 		DisplayName: "Fun-CosyVoice3-0.5B",
 		Subtitle:    "多语种（普通话／粤语／日语／韩语／英语）零样本语音合成算子应用。",
 		GPUCount:    1,
@@ -167,20 +192,66 @@ func NewServer(spec OperatorSpec) *Server {
 	return &Server{Spec: spec}
 }
 
+func (s *Server) EffectiveAppVersion() string {
+	if v := strings.TrimSpace(s.AppVersion); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("VF_APP_VERSION")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(s.Spec.AppVersion); v != "" {
+		return v
+	}
+	return "0.1.1"
+}
+
+func (s *Server) InitStoreFromEnv(ctx context.Context) error {
+	if s.Store != nil {
+		return nil
+	}
+	pgStore, configured, err := OpenPostgresTaskStoreFromEnv(ctx, s.Spec.AppID, os.Getenv)
+	if err != nil {
+		return err
+	}
+	if configured && pgStore != nil {
+		s.Store = pgStore
+	}
+	return nil
+}
+
+func (s *Server) Close() {
+	if s != nil && s.Store != nil {
+		s.Store.Close()
+	}
+}
+
+func contextPlaceholder() context.Context { return context.Background() }
+func withShortTimeout(d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), d)
+}
+
+func (s *Server) renderDashboardHTML() string {
+	normalized := strings.ReplaceAll(embeddedDashboardHTML, "\r\n", "\n")
+	return strings.NewReplacer(
+		"{{TITLE}}", s.Spec.DisplayName,
+		"{{SUBTITLE}}", s.Spec.Subtitle,
+		"{{APP_ID}}", s.Spec.AppID,
+	).Replace(normalized)
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && r.URL.Path == "/healthz" {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "appId": s.Spec.AppID})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "appId": s.Spec.AppID, "version": s.EffectiveAppVersion()})
+		return
+	}
+	if r.URL.Path == StudioDeclarationPath || r.URL.Path == StudioAssetIndexPath || strings.HasPrefix(r.URL.Path, StudioAssetPathPrefix) {
+		s.handleStudio(w, r)
 		return
 	}
 	if r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/dashboard") {
-		html := strings.NewReplacer(
-			"{{TITLE}}", s.Spec.DisplayName,
-			"{{SUBTITLE}}", s.Spec.Subtitle,
-			"{{APP_ID}}", s.Spec.AppID,
-		).Replace(embeddedDashboardHTML)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, html)
+		_, _ = io.WriteString(w, s.renderDashboardHTML())
 		return
 	}
 	if r.URL.Path == "/mcp" && r.Method == http.MethodPost {
@@ -204,8 +275,16 @@ func (s *Server) handleEngine(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sub := strings.TrimPrefix(r.URL.Path, "/api/v1/engine/")
+	querySub := sub
+	if strings.HasPrefix(sub, "logs/") {
+		container := strings.TrimPrefix(sub, "logs/")
+		sub = "logs"
+		querySub = "logs?container=" + container
+	} else if r.URL.RawQuery != "" {
+		querySub = sub + "?" + r.URL.RawQuery
+	}
 	if r.Method != http.MethodGet {
-		if !strings.EqualFold(strings.TrimSpace(r.Header.Get("X-App-Manage")), "true") {
+		if !strings.EqualFold(strings.TrimSpace(r.Header.Get("X-App-Manage")), "true") && !s.hasValidStudioBearer(r) {
 			writeErr(w, http.StatusForbidden, "PERMISSION_DENIED", "app:manage required")
 			return
 		}
@@ -230,10 +309,6 @@ func (s *Server) handleEngine(w http.ResponseWriter, r *http.Request) {
 		}
 		body, _ = json.Marshal(map[string]any{"leaseId": grant.LeaseID, "gpuCount": grant.GPUCount})
 	}
-	querySub := sub
-	if r.URL.RawQuery != "" {
-		querySub = sub + "?" + r.URL.RawQuery
-	}
 	status, resp, err := s.Runtime.Forward(r.Context(), r.Method, querySub, body)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "RUNTIME_UNAVAILABLE", err.Error())
@@ -246,6 +321,8 @@ func (s *Server) handleEngine(w http.ResponseWriter, r *http.Request) {
 				doc["logs"] = SanitizeAndCapLogs(logs)
 				resp, _ = json.Marshal(doc)
 			}
+		} else {
+			resp, _ = json.Marshal(map[string]any{"logs": SanitizeAndCapLogs(string(resp))})
 		}
 	} else if r.Method == http.MethodGet && sub == "events" {
 		var doc map[string]any
@@ -270,7 +347,12 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/v1/tasks" && r.Method == http.MethodGet {
-		writeJSON(w, http.StatusOK, map[string]any{"items": s.listTasks(orgID, projectID)})
+		items, err := s.listTasks(r.Context(), orgID, projectID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
 		return
 	}
 	if r.URL.Path == "/api/v1/tasks" && r.Method == http.MethodPost {
@@ -292,7 +374,11 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		rec, replayed, err := s.submitTask(r.Context(), "ui", userID, orgID, projectID, strings.TrimSpace(req.IdempotencyKey), req.Params)
 		if err != nil {
-			writeErr(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", err.Error())
+			if errors.Is(err, ErrIdempotencyConflict) {
+				writeErr(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", err.Error())
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 			return
 		}
 		code := http.StatusCreated
@@ -304,7 +390,11 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/v1/tasks/") && r.Method == http.MethodGet {
 		taskID := strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/")
-		rec, ok := s.getTask(orgID, taskID)
+		rec, ok, err := s.getTask(r.Context(), orgID, taskID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+			return
+		}
 		if !ok {
 			writeErr(w, http.StatusNotFound, "NOT_FOUND", "task not found")
 			return
@@ -334,7 +424,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			"result": map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": s.Spec.AppID + "-control", "version": "0.2.0"},
+				"serverInfo":      map[string]any{"name": s.Spec.EffectiveServiceName(), "version": s.EffectiveAppVersion()},
 			},
 		})
 	case "tools/list":
@@ -391,7 +481,11 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		params := cloneWithoutKeys(call.Arguments, "idempotency_key", "request_id")
 		rec, _, err := s.submitTask(r.Context(), "mcp", userID, orgID, strings.TrimSpace(projectID), strings.TrimSpace(idemKey), params)
 		if err != nil {
-			writeJSON(w, http.StatusConflict, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32009, "message": "IDEMPOTENCY_CONFLICT"}})
+			if errors.Is(err, ErrIdempotencyConflict) {
+				writeJSON(w, http.StatusConflict, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32009, "message": "IDEMPOTENCY_CONFLICT"}})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32603, "message": err.Error()}})
 			return
 		}
 		res := map[string]any{
@@ -414,13 +508,58 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) submitTask(ctx context.Context, source, userID, orgID, projectID, idemKey string, params map[string]any) (TaskRecord, bool, error) {
 	digest := computeDigest(params)
+	buildRecord := func(seq int64) TaskRecord {
+		now := time.Now().UTC().Format(time.RFC3339)
+		return TaskRecord{
+			TaskID:         s.Spec.AppID + "-" + time.Now().UTC().Format("20060102150405") + "-" + string(rune('a'+int(seq%26))),
+			AppID:          s.Spec.AppID,
+			Source:         source,
+			UserID:         userID,
+			OrganizationID: orgID,
+			ProjectID:      projectID,
+			IdempotencyKey: idemKey,
+			ParamsDigest:   digest,
+			Status:         "queued",
+			Params:         params,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}
+	}
+	if s.Store != nil {
+		rec, replayed, err := s.Store.CreateOrReplay(ctx, buildRecord, orgID, projectID, idemKey, digest)
+		if err != nil || replayed {
+			return rec, replayed, err
+		}
+		if s.Execute != nil {
+			var lease *LeaseGrant
+			if s.Spec.GPUCount > 0 && s.Leases != nil {
+				g, lErr := s.Leases.Acquire(ctx, s.Spec.AppID, rec.TaskID, s.Spec.GPUCount)
+				if lErr == nil {
+					lease = &g
+					defer func() { _ = s.Leases.Release(ctx, g.LeaseID) }()
+				}
+			}
+			out, execErr := s.Execute(ctx, rec, lease)
+			if execErr != nil {
+				rec.Status = "failed"
+				rec.Result = map[string]any{"error": execErr.Error()}
+			} else {
+				rec.Status = "succeeded"
+				rec.Result = out
+			}
+			rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			_ = s.Store.Update(ctx, rec)
+		}
+		return rec, false, nil
+	}
+
 	s.mu.Lock()
 	if idemKey != "" {
 		for _, t := range s.tasks {
 			if t.OrganizationID == orgID && t.ProjectID == projectID && t.IdempotencyKey == idemKey {
 				if t.ParamsDigest != digest {
 					s.mu.Unlock()
-					return TaskRecord{}, false, errors.New("idempotency key reused with different parameters")
+					return TaskRecord{}, false, ErrIdempotencyConflict
 				}
 				s.mu.Unlock()
 				return t, true, nil
@@ -428,21 +567,7 @@ func (s *Server) submitTask(ctx context.Context, source, userID, orgID, projectI
 		}
 	}
 	s.seq++
-	now := time.Now().UTC().Format(time.RFC3339)
-	rec := TaskRecord{
-		TaskID:         s.Spec.AppID + "-" + time.Now().UTC().Format("20060102150405") + "-" + string(rune('a'+s.seq%26)),
-		AppID:          s.Spec.AppID,
-		Source:         source,
-		UserID:         userID,
-		OrganizationID: orgID,
-		ProjectID:      projectID,
-		IdempotencyKey: idemKey,
-		ParamsDigest:   digest,
-		Status:         "queued",
-		Params:         params,
-		CreatedAt:      now,
-		UpdatedAt:      now,
-	}
+	rec := buildRecord(int64(s.seq))
 	s.tasks = append(s.tasks, rec)
 	idx := len(s.tasks) - 1
 	s.mu.Unlock()
@@ -472,7 +597,10 @@ func (s *Server) submitTask(ctx context.Context, source, userID, orgID, projectI
 	return rec, false, nil
 }
 
-func (s *Server) listTasks(orgID, projectID string) []TaskRecord {
+func (s *Server) listTasks(ctx context.Context, orgID, projectID string) ([]TaskRecord, error) {
+	if s.Store != nil {
+		return s.Store.List(ctx, orgID, projectID)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]TaskRecord, 0)
@@ -486,18 +614,21 @@ func (s *Server) listTasks(orgID, projectID string) []TaskRecord {
 		}
 		out = append(out, t)
 	}
-	return out
+	return out, nil
 }
 
-func (s *Server) getTask(orgID, taskID string) (TaskRecord, bool) {
+func (s *Server) getTask(ctx context.Context, orgID, taskID string) (TaskRecord, bool, error) {
+	if s.Store != nil {
+		return s.Store.Get(ctx, orgID, taskID)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, t := range s.tasks {
 		if t.OrganizationID == orgID && t.TaskID == taskID {
-			return t, true
+			return t, true, nil
 		}
 	}
-	return TaskRecord{}, false
+	return TaskRecord{}, false, nil
 }
 
 type HTTPRuntimeForwarder struct {
@@ -571,7 +702,7 @@ func computeDigest(params map[string]any) string {
 }
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
-	writeJSON(w, status, map[string]any{"errorCode": code, "message": msg})
+	writeJSON(w, status, map[string]any{"code": code, "errorCode": code, "message": msg})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

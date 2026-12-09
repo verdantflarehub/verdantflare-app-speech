@@ -17,6 +17,7 @@
     .tabs { display: inline-flex; gap: 4px; padding: 3px; background: var(--subtle); border: 1px solid var(--line); border-radius: 9px; }
     .tab { border: 0; background: none; padding: 6px 14px; border-radius: 7px; font-weight: 600; cursor: pointer; }
     .tab.active { background: var(--accent); color: #fff; }
+    .banner { padding: 10px 14px; border-radius: 10px; background: rgba(181,118,36,0.14); border: 1px solid rgba(181,118,36,0.42); margin-bottom: 14px; display: none; }
     .toolbar { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
     .input, .select, .btn { height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); font: inherit; }
     .btn { cursor: pointer; }
@@ -48,17 +49,25 @@
       <button type="button" class="tab" id="tabEngine" onclick="switchTab('engine')">引擎监控</button>
     </div>
   </header>
+  <div id="stopBanner" class="banner" role="alert">当前应用已停止，暂停受理新任务。</div>
 
   <section id="viewTasks">
     <div class="toolbar">
-      <input id="qInput" class="input" type="search" placeholder="搜索台词或任务号">
-      <select id="srcFilter" class="select">
+      <input id="qInput" class="input" type="search" placeholder="搜索台词或任务号" oninput="renderTaskItems()">
+      <select id="srcFilter" class="select" onchange="renderTaskItems()">
         <option value="all">全部来源</option>
         <option value="ui">UI 试跑</option>
         <option value="mcp">MCP 调用</option>
       </select>
       <button type="button" class="btn" onclick="loadTasks()">刷新</button>
-      <button type="button" class="btn primary">+ 新建任务</button>
+      <button type="button" class="btn primary" onclick="toggleNewTask()">+ 新建任务</button>
+    </div>
+    <div id="newTaskPanel" class="panel ab-stage" hidden>
+      <div class="panel-head"><span>新建语音合成任务</span><button type="button" class="btn" onclick="toggleNewTask()">收起</button></div>
+      <div class="toolbar">
+        <input id="speechTextInput" class="input" type="text" placeholder="输入合成台词">
+        <button type="button" class="btn primary" onclick="submitNewTask()">立即合成</button>
+      </div>
     </div>
     <div class="panel ab-stage">
       <div class="panel-head">
@@ -116,20 +125,64 @@
     </div>
   </section>
   <script>
-    let allEvents = [], eventPage = 1;
+    let allTasks = [], allEvents = [], eventPage = 1;
+    async function apiCall(method, path, bodyObj) {
+      const sdk = window.AppSDK || window.__VF_APP_SDK__ || (window.$wujie && window.$wujie.props && window.$wujie.props.sdk);
+      if (sdk && typeof sdk.app?.request === 'function') {
+        const req = { method, path };
+        if (bodyObj !== undefined) req.body = bodyObj;
+        const res = await sdk.app.request(req);
+        return { ok: true, data: res && res.data !== undefined ? res.data : res };
+      }
+      const opts = { method, headers: {} };
+      if (bodyObj !== undefined) {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(bodyObj);
+      }
+      const r = await fetch(path, opts);
+      const data = await r.json().catch(() => ({}));
+      return { ok: r.ok, status: r.status, data };
+    }
     function switchTab(tab) {
       document.getElementById('viewTasks').hidden = tab !== 'tasks';
       document.getElementById('viewEngine').hidden = tab !== 'engine';
       document.getElementById('tabTasks').classList.toggle('active', tab === 'tasks');
       document.getElementById('tabEngine').classList.toggle('active', tab === 'engine');
+      if (tab === 'engine') loadEngine(); else loadTasks();
+    }
+    function toggleNewTask() {
+      const el = document.getElementById('newTaskPanel');
+      el.hidden = !el.hidden;
+    }
+    async function submitNewTask() {
+      const text = document.getElementById('speechTextInput').value.trim();
+      if (!text) return;
+      const r = await apiCall('POST', '/api/v1/tasks', { params: { text, language: 'zh-CN' } });
+      if (r.status === 409 && r.data && r.data.code === 'APP_STOPPED') {
+        document.getElementById('stopBanner').style.display = 'block';
+        return;
+      }
+      document.getElementById('speechTextInput').value = '';
+      document.getElementById('newTaskPanel').hidden = true;
+      loadTasks();
+    }
+    function renderTaskItems() {
+      const q = (document.getElementById('qInput').value || '').trim().toLowerCase();
+      const src = document.getElementById('srcFilter').value;
+      const items = allTasks.filter(t => {
+        if (src !== 'all' && t.source !== src) return false;
+        if (q && !String(t.taskId || '').toLowerCase().includes(q)) return false;
+        return true;
+      });
+      document.getElementById('taskGrid').innerHTML = items.map(t =>
+        `<article class="card"><div><strong>${t.taskId}</strong></div><div class="sub">${t.source === 'mcp' ? 'MCP 调用' : 'UI 试跑'} · ${t.status}</div><div class="sub">${t.createdAt}</div></article>`
+      ).join('') || '<div class="sub">暂无任务记录</div>';
     }
     async function loadTasks() {
-      const r = await fetch('/api/v1/tasks');
+      const r = await apiCall('GET', '/api/v1/tasks');
       if (!r.ok) return;
-      const d = await r.json();
-      document.getElementById('taskGrid').innerHTML = (d.items || []).map(t =>
-        `<article class="card"><div><strong>${t.taskId}</strong></div><div class="sub">${t.source === 'mcp' ? 'MCP 调用' : 'UI 试跑'} · ${t.status}</div></article>`
-      ).join('') || '<div class="sub">暂无任务记录</div>';
+      allTasks = (r.data && r.data.items) || [];
+      renderTaskItems();
     }
     function renderEvents() {
       const capped = allEvents.slice(0, 50);
@@ -137,10 +190,42 @@
       eventPage = Math.min(Math.max(1, eventPage), pages);
       document.getElementById('eventTotal').textContent = `${capped.length} / 50`;
       document.getElementById('eventPageInfo').textContent = `第 ${eventPage} / ${pages} 页 · 每页 10 条`;
+      const slice = capped.slice((eventPage - 1) * 10, eventPage * 10);
+      document.getElementById('eventRows').innerHTML = slice.map(e =>
+        `<div style="padding:6px 0;border-bottom:1px solid var(--line)"><strong>${e.reason || 'Event'}</strong> · ${e.message || ''}</div>`
+      ).join('') || '<div class="sub">暂无事件记录</div>';
     }
     function stepEvents(d) { eventPage += d; renderEvents(); }
-    async function loadEngine() {}
-    async function loadLogs() {}
+    async function loadEngine() {
+      const [st, ev] = await Promise.all([apiCall('GET', '/api/v1/engine/status'), apiCall('GET', '/api/v1/engine/events')]);
+      if (st.ok && st.data) {
+        const s = st.data;
+        const ready = s.readyReplicas || 0, desired = s.desiredReplicas ?? s.replicas ?? 0;
+        document.getElementById('sumReplicas').textContent = `${ready} / ${desired}`;
+        const running = ready > 0;
+        document.getElementById('workloadBody').innerHTML = `<tr>
+          <td>{{APP_ID}}</td>
+          <td>${running ? '运行中' : '休眠 (0 副本)'}</td>
+          <td>${s.resourcesSummary || 'CPU 1 核 · 内存 6 GiB · GPU 1 卡'}</td>
+          <td>${s.uptime || '-'}</td>
+          <td class="right">${running
+            ? '<button class="icon-btn danger" title="缩容至 0 并释放显存" onclick="engineAct(\'reclaim\')">■</button>'
+            : '<button class="icon-btn" title="启动" onclick="engineAct(\'warm\')">▶</button>'}</td>
+        </tr>`;
+      }
+      if (ev.ok && ev.data) { allEvents = ev.data.items || []; renderEvents(); }
+      loadLogs();
+    }
+    async function loadLogs() {
+      const c = document.getElementById('logContainer').value;
+      const r = await apiCall('GET', '/api/v1/engine/logs/' + encodeURIComponent(c));
+      if (r.ok && r.data) { document.getElementById('logBox').textContent = r.data.logs || '暂无日志'; }
+    }
+    async function engineAct(act) {
+      await apiCall('POST', '/api/v1/engine/' + act, {});
+      loadEngine();
+    }
+    loadTasks();
   </script>
 </body>
 </html>

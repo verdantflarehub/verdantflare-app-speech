@@ -5,6 +5,7 @@ on:
     branches: [release]
     paths:
       - go.mod
+      - go.sum
       - internal/operatorcontrol/**
       - services/speech-indextts2-control/**
       - scripts/check-image-absent.sh
@@ -17,7 +18,7 @@ concurrency:
 env:
   REGISTRY_ENDPOINT: ${{ secrets.REGISTRY_ENDPOINT_ALIYUN }}
   IMAGE_NAME: wod/verdantflare-app
-  IMAGE_VERSION: speech-indextts2-control-v0.2.0
+  IMAGE_VERSION: speech-indextts2-control-v0.2.1
 jobs:
   image:
     name: Build and publish speech-indextts2-control
