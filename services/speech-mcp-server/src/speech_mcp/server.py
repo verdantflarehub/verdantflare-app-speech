@@ -75,12 +75,9 @@ def applications(service, mcp_token, registry=None, start_worker=True):
         async def boundary(request, call_next):
             path = request.url.path
             is_health = path in ("/health", "/speech/health")
-            is_artifact = path.startswith("/artifacts/") or path.startswith("/speech/artifacts/")
             if not is_health:
                 values = request.headers.getlist("authorization")
-                if is_artifact and not values:
-                    pass
-                elif len(values) != 1 or not secrets.compare_digest(values[0].encode(), ("Bearer " + credential).encode()):
+                if len(values) != 1 or not secrets.compare_digest(values[0].encode(), ("Bearer " + credential).encode()):
                     return JSONResponse({"code": "UNAUTHORIZED", "error": "unauthorized"}, status_code=401)
             raw_path = request.scope.get("raw_path", b"").split(b"?", 1)[0].decode()
             disallow_query = path in ("/mcp", "/speech/mcp") and bool(request.url.query)

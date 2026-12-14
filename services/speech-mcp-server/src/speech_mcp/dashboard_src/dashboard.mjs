@@ -8,6 +8,10 @@ const STATUS_TABS = [
   { key: "recovery_required", label: "待恢复" },
 ];
 const LOCAL_LOGO = `<svg class="channel-logo" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>`;
+const OPERATOR_APP_BY_ENGINE = {
+  indextts2: "speech-indextts2",
+  cosyvoice3: "speech-cosyvoice3",
+};
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) =>
@@ -393,6 +397,15 @@ function renderModelsAndMcp() {
           emotion_inputs: ["emotion_vector", "emotion_text", "emotion_reference"],
           unsupported: ["exact_duration", "speed", "cancel", "non_verbal", "streaming"],
         },
+        {
+          engine: "cosyvoice3",
+          ready: false,
+          model_manifest_sha256: "0".repeat(64),
+          max_text_chars: 300,
+          reference_audio: { min_seconds: 3, max_seconds: 15, max_bytes: 10485760 },
+          emotion_inputs: ["emotion_text"],
+          unsupported: ["exact_duration", "speed", "cancel", "non_verbal", "streaming"],
+        },
       ];
   const primary = engineList[0];
 
@@ -405,6 +418,9 @@ function renderModelsAndMcp() {
       : "离线 · 待唤醒";
     const engineId = eng.engine || "indextts2";
     const isCosy = engineId === "cosyvoice3";
+    const operatorAppId = Object.prototype.hasOwnProperty.call(OPERATOR_APP_BY_ENGINE, engineId)
+      ? OPERATOR_APP_BY_ENGINE[engineId]
+      : null;
     const title =
       engineId === "indextts2"
         ? "IndexTTS2"
@@ -413,6 +429,7 @@ function renderModelsAndMcp() {
         : engineId;
     return {
       id: engineId,
+      operatorAppId,
       mark: engineId === "indextts2" ? "IX" : isCosy ? "CV" : String(engineId).slice(0, 2).toUpperCase(),
       title,
       badge: badgeText,
@@ -476,7 +493,10 @@ function renderModelsAndMcp() {
           <div>明确不支持：<strong>${esc(m.unsupported)}</strong></div>
         </div>
         <p style="font-size:12.5px">${esc(m.desc)}</p>
-        <div class="model-foot"><div class="tags">${m.foot.map((f) => `<span>${esc(f)}</span>`).join("")}</div></div>
+        <div class="model-foot">
+          <div class="tags">${m.foot.map((f) => `<span>${esc(f)}</span>`).join("")}</div>
+          ${m.operatorAppId ? `<button type="button" class="btn-open-operator" data-open-operator="${esc(m.operatorAppId)}">打开算子 ↗</button>` : ""}
+        </div>
       </article>`
         )
         .join("")}
@@ -1086,6 +1106,16 @@ async function handleTaskAction(action, taskId) {
 
 function bindEvents() {
   document.addEventListener("click", (e) => {
+    const openOperatorBtn = e.target.closest("[data-open-operator]");
+    if (openOperatorBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const appId = openOperatorBtn.dataset.openOperator;
+      if (appId && state.sdk?.capabilities?.call) {
+        void state.sdk.capabilities.call("navigation.openApp", { appId, path: "/" }).catch(() => {});
+      }
+      return;
+    }
     const actionBtn = e.target.closest("[data-task-action]");
     if (actionBtn) {
       e.preventDefault();

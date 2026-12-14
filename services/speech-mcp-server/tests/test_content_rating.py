@@ -362,9 +362,9 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp_stats_pref.json()["total"], 1)
 
             # HTTP /artifacts/{id}/content and /speech/artifacts/{id}/content without X-VF-Include-NSFW return 404
-            resp_art_hidden = await client.get(f"/artifacts/{self.ref_nsfw['version_id']}/content")
+            resp_art_hidden = await client.get(f"/artifacts/{self.ref_nsfw['version_id']}/content", headers=headers)
             self.assertEqual(resp_art_hidden.status_code, 404)
-            resp_art_hidden_pref = await client.get(f"/speech/artifacts/{self.ref_nsfw['version_id']}/content")
+            resp_art_hidden_pref = await client.get(f"/speech/artifacts/{self.ref_nsfw['version_id']}/content", headers=headers)
             self.assertEqual(resp_art_hidden_pref.status_code, 404)
 
             # HTTP /api/tasks with X-VF-Include-NSFW: 1 includes the nsfw task with UI fields
@@ -392,7 +392,7 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
             # HTTP /artifacts/{id}/content with X-VF-Include-NSFW: 1 returns 200
             resp_art_shown = await client.get(
                 f"/artifacts/{self.ref_nsfw['version_id']}/content",
-                headers={"X-VF-Include-NSFW": "1"},
+                headers={**headers, "X-VF-Include-NSFW": "1"},
             )
             self.assertEqual(resp_art_shown.status_code, 200)
 
@@ -557,35 +557,54 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(del2.json(), {"status": "deleted", "task_id": tid2})
 
     async def test_artifact_content_returns_real_wav_or_explicit_http_errors(self) -> None:
+        auth_headers = {"Authorization": f"Bearer {self.token}"}
+        forged_headers = {
+            "X-Organization-Id": self.p["organization_id"],
+            "X-User-Id": self.p["subject_id"],
+            "X-Request-Id": self.p["request_id"],
+            "X-VF-Include-NSFW": "1",
+        }
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=self.app),
             base_url="https://test",
         ) as client:
-            # 1. Valid artifact returns 200 and full WAV bytes
-            ok_resp = await client.get(f"/artifacts/{self.ref_gen['version_id']}/content")
+            # 0. In-cluster calls without internal Bearer token are strictly rejected (401)
+            for unauth_path in (
+                "/api/tasks",
+                f"/api/tasks/{self.row_gen['task_id']}",
+                f"/api/tasks/{self.row_gen['task_id']}/audio/editing",
+                f"/artifacts/{self.ref_gen['version_id']}/content",
+                f"/speech/artifacts/{self.ref_gen['version_id']}/content",
+                "/internal/dashboard-declaration",
+            ):
+                self.assertEqual((await client.get(unauth_path)).status_code, 401, unauth_path)
+                self.assertEqual((await client.get(unauth_path, headers=forged_headers)).status_code, 401, unauth_path)
+
+            # 1. Valid artifact with Bearer token returns 200 and full WAV bytes
+            ok_resp = await client.get(f"/artifacts/{self.ref_gen['version_id']}/content", headers=auth_headers)
             self.assertEqual(ok_resp.status_code, 200)
             self.assertEqual(ok_resp.content, self.valid_wav)
             self.assertEqual(ok_resp.headers["content-type"], "audio/wav")
 
             # 2. Unknown artifact returns 404
-            missing_resp = await client.get(f"/artifacts/{new_id()}/content")
+            missing_resp = await client.get(f"/artifacts/{new_id()}/content", headers=auth_headers)
             self.assertEqual(missing_resp.status_code, 404)
             self.assertEqual(missing_resp.json()["code"], "NOT_FOUND")
 
             # 3. Upstream Failure(503) or unexpected Exception returns 502 instead of fake 16-byte WAV header
             self.peers.task_output_content.side_effect = Failure("dependency_unavailable", 503, True)
-            err_502 = await client.get(f"/artifacts/{self.ref_gen['version_id']}/content")
+            err_502 = await client.get(f"/artifacts/{self.ref_gen['version_id']}/content", headers=auth_headers)
             self.assertEqual(err_502.status_code, 502)
             self.assertEqual(err_502.json(), {"code": "UPSTREAM_ERROR", "error": "artifact_read_failed"})
 
             self.peers.task_output_content.side_effect = RuntimeError("storage timeout")
-            err_exc = await client.get(f"/speech/artifacts/{self.ref_gen['version_id']}/content")
+            err_exc = await client.get(f"/speech/artifacts/{self.ref_gen['version_id']}/content", headers=auth_headers)
             self.assertEqual(err_exc.status_code, 502)
             self.assertEqual(err_exc.json(), {"code": "UPSTREAM_ERROR", "error": "artifact_read_failed"})
 
             # 4. Upstream Failure(403) or Failure(404) preserves status code
             self.peers.task_output_content.side_effect = Failure("permission_denied", 403)
-            err_403 = await client.get(f"/artifacts/{self.ref_gen['version_id']}/content")
+            err_403 = await client.get(f"/artifacts/{self.ref_gen['version_id']}/content", headers=auth_headers)
             self.assertEqual(err_403.status_code, 403)
             self.assertEqual(err_403.json()["code"], "PERMISSION_DENIED")
 
@@ -596,7 +615,7 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
             self.row_gen["state"]["outputs"].append(
                 {"name": "broken.wav", "version_id": no_ref_vid, "mime": "audio/wav"}
             )
-            no_ref_resp = await client.get(f"/artifacts/{no_ref_vid}/content")
+            no_ref_resp = await client.get(f"/artifacts/{no_ref_vid}/content", headers=auth_headers)
             self.assertEqual(no_ref_resp.status_code, 404)
             self.assertEqual(no_ref_resp.json(), {"code": "NOT_FOUND", "error": "artifact_not_found"})
 
@@ -618,10 +637,23 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
             self.assertIn("3 组 7 项工具", html_text)
             self.assertNotIn("3 组 5 项工具", html_text)
 
+            decl_resp = await client.get("/internal/dashboard-declaration", headers=headers)
+            self.assertEqual(decl_resp.status_code, 200)
+            decl_json = decl_resp.json()
+            self.assertEqual(decl_json["dashboard"]["optionalCapabilities"], ["navigation.openApp"])
+            self.assertNotIn("navigation.open", decl_json["dashboard"]["optionalCapabilities"])
+
             mjs_resp = await client.get("/internal/dashboard/assets/dashboard.mjs", headers=headers)
             self.assertEqual(mjs_resp.status_code, 200)
             mjs_text = mjs_resp.text
             self.assertNotIn('id: "whisper-small"', mjs_text)
+            self.assertIn('indextts2: "speech-indextts2"', mjs_text)
+            self.assertIn('cosyvoice3: "speech-cosyvoice3"', mjs_text)
+            self.assertIn('navigation.openApp', mjs_text)
+            self.assertIn('data-open-operator', mjs_text)
+            self.assertIn('打开算子', mjs_text)
+            self.assertNotIn("navigation.open'", mjs_text)
+            self.assertNotIn('navigation.open"', mjs_text)
             for tool_name in (
                 "speech.capabilities",
                 "speech.voices",
@@ -632,6 +664,79 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
                 "speech.rate_content",
             ):
                 self.assertIn(tool_name, mjs_text)
+
+            # Behavioral JS verification: 2 local operator cards render buttons & call navigation.openApp once; cloud card renders none
+            import shutil
+            import subprocess
+            if shutil.which("node"):
+                js_script = r"""
+                import assert from 'node:assert/strict';
+                import fs from 'node:fs';
+                import vm from 'node:vm';
+                const src = fs.readFileSync('src/speech_mcp/dashboard_src/dashboard.mjs', 'utf8');
+                const bodySrc = src.slice(0, src.lastIndexOf('mount();'));
+                const els = new Map();
+                const getEl = (sel) => {
+                  if (!els.has(sel)) els.set(sel, { innerHTML: '', textContent: '', hidden: false, addEventListener(){} });
+                  return els.get(sel);
+                };
+                let clickHandler = null;
+                const calls = [];
+                const document = {
+                  querySelector: getEl,
+                  querySelectorAll: () => [],
+                  addEventListener(ev, fn) { if (ev === 'click') clickHandler = fn; },
+                  documentElement: { dataset: {} },
+                  body: { dataset: {} },
+                };
+                const ctx = {
+                  document,
+                  window: { location: { hash: '' }, addEventListener(){} },
+                  setInterval: () => 1,
+                  clearInterval() {},
+                };
+                vm.createContext(ctx);
+                vm.runInContext(bodySrc + `\nglobalThis.__test = { state, renderModelsAndMcp, bindEvents };`, ctx);
+                const { state, renderModelsAndMcp, bindEvents } = ctx.__test;
+                state.sdk = {
+                  capabilities: {
+                    call: async (cap, payload) => { calls.push({ cap, payload }); }
+                  }
+                };
+                state.modelsData = {
+                  engines: [
+                    { engine: 'indextts2', ready: true },
+                    { engine: 'cosyvoice3', ready: false },
+                    { engine: 'cloud-tts-preview', ready: true }
+                  ],
+                  runtime: { wake_on_task: true }
+                };
+                renderModelsAndMcp();
+                const html = getEl('#modelGroups').innerHTML;
+                const matches = [...html.matchAll(/data-open-operator="([^"]+)"/g)].map(m => m[1]);
+                assert.deepEqual(matches, ['speech-indextts2', 'speech-cosyvoice3']);
+                assert.ok(!/pod/i.test(html), 'zero pod metric strings allowed');
+                bindEvents();
+                for (const appId of ['speech-indextts2', 'speech-cosyvoice3']) {
+                  const before = calls.length;
+                  clickHandler({
+                    preventDefault() {},
+                    stopPropagation() {},
+                    target: { closest: (sel) => sel === '[data-open-operator]' ? { dataset: { openOperator: appId } } : null }
+                  });
+                  assert.equal(calls.length, before + 1);
+                  assert.equal(calls[calls.length - 1].cap, 'navigation.openApp');
+                  assert.equal(JSON.stringify(calls[calls.length - 1].payload), JSON.stringify({ appId, path: '/' }));
+                }
+                """
+                proc = subprocess.run(
+                    ["node", "--input-type=module", "-e", js_script],
+                    cwd=Path(__file__).resolve().parents[1],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
 
 if __name__ == "__main__":

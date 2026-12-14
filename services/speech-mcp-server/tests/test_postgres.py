@@ -3,14 +3,19 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 import unittest
 
-import psycopg
-from psycopg.conninfo import make_conninfo
+try:
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+    from speech_mcp.store import Store
+except ImportError:  # pragma: no cover
+    psycopg = None
+    make_conninfo = None
+    Store = object
 
 from speech_mcp.domain import Failure, new_id
-from speech_mcp.store import Store
 
 
-@unittest.skipUnless(os.environ.get("SPEECH_TEST_DATABASE_URL"), "5090 database required")
+@unittest.skipUnless(psycopg is not None and os.environ.get("SPEECH_TEST_DATABASE_URL"), "5090 database required")
 class PostgresTests(unittest.TestCase):
     def test_result_recovery_precedes_new_gpu_admission(self):
         dsn = os.environ["SPEECH_TEST_DATABASE_URL"]

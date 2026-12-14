@@ -42,7 +42,7 @@ def build_bundle(version=None):
             "sdkMajor": 1,
             "minimumSdkVersion": "1.2.0",
             "requiredCapabilities": ["app.request", "context.read"],
-            "optionalCapabilities": ["navigation.open"],
+            "optionalCapabilities": ["navigation.openApp"],
             "appApiPolicyRef": "speech-mcp-dashboard-v1",
             "keepAlive": False,
         },
