@@ -18,7 +18,7 @@ concurrency:
 env:
   REGISTRY_ENDPOINT: ${{ secrets.REGISTRY_ENDPOINT_ALIYUN }}
   IMAGE_NAME: wod/verdantflare-app
-  IMAGE_VERSION: speech-indextts2-control-v0.2.1
+  IMAGE_VERSION: speech-indextts2-control-v0.2.2
 jobs:
   image:
     name: Build and publish speech-indextts2-control

@@ -114,6 +114,7 @@ type Server struct {
 	Store       TaskStore
 	Runtime     RuntimeForwarder
 	Leases      LeaseClient
+	LeaseProxy  *LeaseProxy
 	IsStopped   func(ctx context.Context) bool
 	Execute     func(ctx context.Context, task TaskRecord, lease *LeaseGrant) (map[string]any, error)
 
@@ -256,6 +257,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/mcp" && r.Method == http.MethodPost {
 		s.handleMCP(w, r)
+		return
+	}
+	if r.URL.Path == "/api/v1/leases" || strings.HasPrefix(r.URL.Path, "/api/v1/leases/") {
+		s.handleLeases(w, r)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/v1/engine/") {

@@ -1207,6 +1207,8 @@ class Worker:
                         if isinstance(health, dict) and int(health.get("active_tasks") or 0) > 0:
                             return False
                         try:
+                            await asyncio.to_thread(self.gpu.stop_deployment_and_wait, *dep_args, lease_id=lid)
+                        except TypeError:
                             await asyncio.to_thread(self.gpu.stop_deployment_and_wait, *dep_args)
                         except Exception:
                             return False
@@ -1353,7 +1355,10 @@ class Worker:
                     live_lease.update(renewed)
 
         try:
-            await asyncio.to_thread(self.gpu.stop_deployment_and_wait, target_dep, on_wait=_on_pod_exit_wait)
+            try:
+                await asyncio.to_thread(self.gpu.stop_deployment_and_wait, target_dep, on_wait=_on_pod_exit_wait, lease_id=lid)
+            except TypeError:
+                await asyncio.to_thread(self.gpu.stop_deployment_and_wait, target_dep, on_wait=_on_pod_exit_wait)
         except Exception:
             log.warning("speech_scale_down_pod_exit_wait_incomplete lease_id=%s", lid)
             return False
@@ -1487,14 +1492,25 @@ class Worker:
             attempt_id = f"att-{attempt_seq}"
             state["gpu_queue_started_at"] = time.time()
 
+            holder_override = target_dep or ("speech-cosyvoice3" if eng == "cosyvoice3" else "speech-indextts2")
             try:
-                decision = await asyncio.to_thread(
-                    self.scheduler.acquire,
-                    parent_task_id=row["task_id"],
-                    attempt_id=attempt_id,
-                    k8s_slots_required=slots_required,
-                    runtime_identity=pre_ident,
-                )
+                if getattr(self.scheduler, "operator_lease_proxies", None):
+                    decision = await asyncio.to_thread(
+                        self.scheduler.acquire,
+                        parent_task_id=row["task_id"],
+                        attempt_id=attempt_id,
+                        k8s_slots_required=slots_required,
+                        runtime_identity=pre_ident,
+                        holder_app_id=holder_override,
+                    )
+                else:
+                    decision = await asyncio.to_thread(
+                        self.scheduler.acquire,
+                        parent_task_id=row["task_id"],
+                        attempt_id=attempt_id,
+                        k8s_slots_required=slots_required,
+                        runtime_identity=pre_ident,
+                    )
             except Exception as exc:
                 raise Failure("waiting_gpu_lease", 503, True) from exc
 
@@ -1610,8 +1626,18 @@ class Worker:
         prior_phase = row["phase"]
         if prior_phase == "reference":
             await asyncio.to_thread(self.store.checkpoint, row, phase="loading_model")
+        active_lid = str((state.get("gpu_scheduler_lease") or {}).get("lease_id") or "")
         if self._scale_enabled():
-            await asyncio.to_thread(self.gpu.scale_deployment_to, 1, *dep_args)
+            try:
+                await asyncio.to_thread(self.gpu.scale_deployment_to, 1, *dep_args, lease_id=active_lid)
+            except TypeError:
+                await asyncio.to_thread(self.gpu.scale_deployment_to, 1, *dep_args)
+            except RuntimeError as rt_err:
+                if "APP_STOPPED" in str(rt_err):
+                    if self.scheduler.enabled and state.get("gpu_scheduler_lease"):
+                        await self._release_scheduler_lease(row, reason="app_stopped")
+                    raise Failure("APP_STOPPED", 409, False) from rt_err
+                raise
         elif getattr(self.gpu, "enabled", False):
             await asyncio.to_thread(self.gpu.scale_to, 1)
         ready_budget = float(getattr(self.gpu, "ready_seconds", 900))

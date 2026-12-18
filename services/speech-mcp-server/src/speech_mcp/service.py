@@ -52,8 +52,8 @@ class Service:
         )
         self.gpu = gpu if gpu is not None else GpuCoordinator.from_environment()
         self.scheduler = scheduler if scheduler is not None else SchedulerLeaseClient.from_environment(store=store)
-        if os.environ.get("INDEXTTS2_OPERATOR_MCP_URL", "").strip():
-            # D4 operator forwarding active: speech-mcp no longer holds K8s Lease or deployments/scale
+        if os.environ.get("INDEXTTS2_OPERATOR_MCP_URL", "").strip() and not getattr(self.scheduler, "enabled", False):
+            # D4 stateless alias mode (no :5056 scheduler configured): speech-mcp forwards to operator MCP
             if hasattr(self.gpu, "disable_legacy_lease"):
                 self.gpu.disable_legacy_lease()
             if hasattr(self.gpu, "enabled"):
@@ -656,7 +656,7 @@ class Service:
             return public(row, filter_nsfw_outputs=self.active_ratings())
         req_engine = args.get("engine") or "indextts2"
         op_url, canonical_tool, op_app_id = self.operator_mcp_for(req_engine)
-        if op_url:
+        if op_url and not getattr(self.scheduler, "enabled", False):
             return await self._forward_to_operator_mcp(op_url, canonical_tool, op_app_id, args, p)
         prior = await asyncio.to_thread(self.store.existing, p, args)
         if prior:

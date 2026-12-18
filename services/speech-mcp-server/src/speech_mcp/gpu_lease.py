@@ -72,6 +72,23 @@ def held_by_other(lease: dict | None, holder: str, now: datetime) -> str | None:
     return None
 
 
+def _operator_control_origins_from_env() -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for env_key, dep_name in (
+        ("INDEXTTS2_OPERATOR_MCP_URL", os.environ.get("GPU_TASK_DEPLOYMENT", "speech-indextts2").strip() or "speech-indextts2"),
+        ("COSYVOICE3_OPERATOR_MCP_URL", os.environ.get("GPU_COSYVOICE3_DEPLOYMENT", "speech-cosyvoice3").strip() or "speech-cosyvoice3"),
+    ):
+        raw = os.environ.get(env_key, "").strip().rstrip("/")
+        if raw:
+            origin = raw[:-4] if raw.endswith("/mcp") else raw
+            mapping[dep_name] = origin
+            if env_key == "INDEXTTS2_OPERATOR_MCP_URL":
+                mapping["speech-indextts2"] = origin
+            elif env_key == "COSYVOICE3_OPERATOR_MCP_URL":
+                mapping["speech-cosyvoice3"] = origin
+    return mapping
+
+
 def _scheduler_env_enabled() -> bool:
     url = os.environ.get("STATION_GPU_SCHEDULER_URL", "").strip()
     tok = (
@@ -79,6 +96,66 @@ def _scheduler_env_enabled() -> bool:
         or os.environ.get("STATION_RUNTIME_GPU_TOKEN", "").strip()
     )
     return bool(url and tok)
+
+
+class OperatorControlApi:
+    """Scale and status client delegating 0<->1 inference lifecycle to speech-*-control /api/v1/engine/*."""
+
+    def __init__(self, origins: dict[str, str], *, org_id: str = "") -> None:
+        self.origins = {k: v.rstrip("/") for k, v in origins.items() if k and v}
+        self.org_id = org_id.strip() or os.environ.get("STATION_ORGANIZATION_ID", "").strip() or "station"
+
+    @classmethod
+    def from_environment(cls) -> "OperatorControlApi | None":
+        origins = _operator_control_origins_from_env()
+        return cls(origins) if origins else None
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "X-User-Id": "speech-mcp",
+            "X-Organization-Id": self.org_id,
+            "X-App-Manage": "true",
+        }
+
+    def _origin_for(self, name: str) -> str:
+        origin = self.origins.get(name) or ""
+        if not origin:
+            raise RuntimeError(f"operator_control_unconfigured:{name}")
+        return origin
+
+    def get_lease(self, name: str) -> dict | None:
+        _ = name
+        return None
+
+    def get_scale(self, name: str) -> int:
+        origin = self._origin_for(name)
+        with httpx.Client(timeout=15.0, trust_env=False) as client:
+            resp = client.get(f"{origin}/api/v1/engine/status", headers=self._headers())
+            resp.raise_for_status()
+            doc = resp.json() if resp.content else {}
+            return int(doc.get("desiredReplicas") or 0)
+
+    def deployment_pods(self, name: str) -> list[dict]:
+        origin = self._origin_for(name)
+        with httpx.Client(timeout=15.0, trust_env=False) as client:
+            resp = client.get(f"{origin}/api/v1/engine/status", headers=self._headers())
+            resp.raise_for_status()
+            doc = resp.json() if resp.content else {}
+            desired = int(doc.get("desiredReplicas") or 0)
+            ready = int(doc.get("readyReplicas") or 0)
+            if desired > 0 or ready > 0:
+                return [{"metadata": {"name": f"{name}-pod"}, "status": {"phase": "Running"}}]
+            return []
+
+    def patch_scale(self, name: str, replicas: int, *, lease_id: str = "") -> None:
+        origin = self._origin_for(name)
+        action = "warm" if replicas > 0 else "reclaim"
+        body = {"leaseId": lease_id} if lease_id else {}
+        with httpx.Client(timeout=60.0, trust_env=False) as client:
+            resp = client.post(f"{origin}/api/v1/engine/{action}", json=body, headers=self._headers())
+            if resp.status_code == 409 and "APP_STOPPED" in resp.text:
+                raise RuntimeError("APP_STOPPED")
+            resp.raise_for_status()
 
 
 class MemoryApi:
@@ -273,11 +350,13 @@ class GpuCoordinator:
             namespace = namespace_file.read_text(encoding="utf-8").strip()
         namespace = namespace or "verdantflare-app"
         if _scheduler_env_enabled():
+            op_api = OperatorControlApi.from_environment()
+            scale_api = op_api if op_api is not None else (K8sApi(namespace) if deployment else None)
             coord = cls(
-                api=K8sApi(namespace) if deployment else None,
+                api=scale_api,
                 role="",
                 holder="",
-                deployment=deployment,
+                deployment=deployment or ("speech-indextts2" if op_api is not None else None),
                 enabled=False,
                 idle_seconds=int(os.environ.get("GPU_IDLE_SECONDS", "600")),
                 queue_seconds=int(os.environ.get("GPU_QUEUE_SECONDS", "1200")),
@@ -350,9 +429,13 @@ class GpuCoordinator:
         if self.api.get_scale(self.deployment) != replicas:
             self.api.patch_scale(self.deployment, replicas)
 
-    def scale_deployment_to(self, replicas: int, deployment: str | None = None) -> None:
+    def scale_deployment_to(self, replicas: int, deployment: str | None = None, *, lease_id: str = "") -> None:
         target = deployment or self.deployment
         if self.api is None or not target:
+            return
+        if isinstance(self.api, OperatorControlApi):
+            if replicas == 0 or self.api.get_scale(target) != replicas:
+                self.api.patch_scale(target, replicas, lease_id=lease_id)
             return
         if self.api.get_scale(target) != replicas:
             self.api.patch_scale(target, replicas)
@@ -363,11 +446,11 @@ class GpuCoordinator:
             return []
         return list(self.api.deployment_pods(target))
 
-    def stop_deployment_and_wait(self, deployment: str | None = None, *, on_wait=None) -> None:
+    def stop_deployment_and_wait(self, deployment: str | None = None, *, on_wait=None, lease_id: str = "") -> None:
         target = deployment or self.deployment
         if self.api is None or not target:
             raise RuntimeError("gpu_shutdown_unavailable")
-        self.scale_deployment_to(0, target)
+        self.scale_deployment_to(0, target, lease_id=lease_id)
         deadline = self._monotonic() + self.ready_seconds
         while True:
             # Include terminating/terminal Pods: desired replicas=0 alone is insufficient.
@@ -569,11 +652,23 @@ class SchedulerLeaseClient:
         pending_releases_backend: str | None = None,
         owner_pod_uid: str | None = None,
         claim_seconds: int = 30,
+        operator_lease_proxies: dict[str, str] | None = None,
     ) -> None:
         self.base_url = base_url.strip().rstrip("/")
         self.token = token.strip()
         self.holder_app_id = holder_app_id.strip() or "speech-mcp"
-        self.enabled = bool(self.base_url and self.token) if enabled is None else bool(enabled)
+        self.operator_lease_proxies: dict[str, str] = {
+            str(k).strip(): str(v).strip().rstrip("/")
+            for k, v in (operator_lease_proxies or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
+        self._lease_holder_by_id: dict[str, str] = {}
+        self._org_id = os.environ.get("STATION_ORGANIZATION_ID", "").strip() or "station"
+        self.enabled = (
+            bool((self.base_url and self.token) or self.operator_lease_proxies)
+            if enabled is None
+            else bool(enabled)
+        )
         self._client = client
         self._pending_lock = threading.RLock()
         self._store = store
@@ -658,6 +753,12 @@ class SchedulerLeaseClient:
             default_dir = Path("/data/speech-mcp") if Path("/data").is_dir() else Path(tempfile.gettempdir())
             resolved_journal = env_journal or pending_releases_path or (default_dir / "gpu_pending_releases.json")
 
+        op_proxies: dict[str, str] = {}
+        if url and tok:
+            for dep_k, origin in _operator_control_origins_from_env().items():
+                if dep_k in ("speech-indextts2", "speech-cosyvoice3"):
+                    op_proxies[dep_k] = f"{origin}/api/v1/leases"
+
         return cls(
             base_url=url,
             token=tok,
@@ -666,6 +767,7 @@ class SchedulerLeaseClient:
             store=store,
             pending_releases_backend=backend,
             owner_pod_uid=owner_pod_uid,
+            operator_lease_proxies=op_proxies,
         )
 
     def attach_store(self, store: object | None) -> None:
@@ -746,12 +848,45 @@ class SchedulerLeaseClient:
             return False
         return str(data.get("state") or "").strip().lower() in ("released", "expired")
 
-    def _request_raw(self, method: str, path: str, payload: dict | None = None) -> httpx.Response:
-        headers = {"Authorization": f"Bearer {self.token}"}
+    def _resolve_target(self, path: str, *, holder_app_id: str = "", lease_id: str = "") -> tuple[str, dict[str, str]]:
+        eff_holder = holder_app_id.strip()
+        if not eff_holder and lease_id:
+            with self._pending_lock:
+                eff_holder = self._lease_holder_by_id.get(lease_id, "")
+        proxy_base = self.operator_lease_proxies.get(eff_holder, "") if eff_holder else ""
+        if proxy_base and path.startswith("/internal/v1/gpu-scheduler/leases"):
+            suffix = path[len("/internal/v1/gpu-scheduler/leases"):]
+            headers = {
+                "X-User-Id": "speech-mcp",
+                "X-Organization-Id": self._org_id,
+                "X-App-Manage": "true",
+            }
+            return proxy_base + suffix, headers
+        return self.base_url + path, {"Authorization": f"Bearer {self.token}"}
+
+    def _remember_lease_holder(self, data: object, fallback_holder: str = "") -> None:
+        if not isinstance(data, dict):
+            return
+        lid = str(data.get("lease_id") or "").strip()
+        holder = str(data.get("holder_app_id") or fallback_holder or "").strip()
+        if lid and holder:
+            with self._pending_lock:
+                self._lease_holder_by_id[lid] = holder
+
+    def _request_raw(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        *,
+        holder_app_id: str = "",
+        lease_id: str = "",
+    ) -> httpx.Response:
+        full_url, headers = self._resolve_target(path, holder_app_id=holder_app_id, lease_id=lease_id)
         if self._client is not None:
-            return self._client.request(method, self.base_url + path, json=payload, headers=headers, timeout=15.0)
-        with httpx.Client(timeout=15.0, trust_env=False) as http:
-            return http.request(method, self.base_url + path, json=payload, headers=headers)
+            return self._client.request(method, full_url, json=payload, headers=headers, timeout=20.0)
+        with httpx.Client(timeout=20.0, trust_env=False) as http:
+            return http.request(method, full_url, json=payload, headers=headers)
 
     @staticmethod
     def _parse_error(resp: httpx.Response) -> SchedulerError:
@@ -776,16 +911,26 @@ class SchedulerLeaseClient:
                     msg = nested["message"]
         return SchedulerError(code, msg, status_code=resp.status_code)
 
-    def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        *,
+        holder_app_id: str = "",
+        lease_id: str = "",
+    ) -> dict:
         try:
-            resp = self._request_raw(method, path, payload)
+            resp = self._request_raw(method, path, payload, holder_app_id=holder_app_id, lease_id=lease_id)
         except SchedulerError:
             raise
         except Exception as exc:
             raise SchedulerError("TRANSPORT_ERROR", str(exc), status_code=503) from exc
         if resp.status_code >= 400:
             raise self._parse_error(resp)
-        return resp.json() if resp.content else {}
+        data = resp.json() if resp.content else {}
+        self._remember_lease_holder(data, holder_app_id)
+        return data
 
     def get_pending_release(self, lease_id: str) -> dict | None:
         if self._pending_backend == "postgres":
@@ -830,11 +975,14 @@ class SchedulerLeaseClient:
                     for k, v in raw_body.items()
                     if k != "expected_version" and not str(k).startswith("_")
                 }
+                saved_holder = str(raw_body.get("_holder_app_id") or "")
                 try:
                     resp = self._request_raw(
                         "POST",
                         f"/internal/v1/gpu-scheduler/leases/{lease_id}/release",
                         retry_body,
+                        holder_app_id=saved_holder,
+                        lease_id=lease_id,
                     )
                     if resp.status_code == 200:
                         data = resp.json() if resp.content else {}
@@ -893,8 +1041,15 @@ class SchedulerLeaseClient:
                 for k, v in body.items()
                 if k != "expected_version" and not str(k).startswith("_")
             }
+            saved_holder = str(body.get("_holder_app_id") or "")
             try:
-                resp = self._request_raw("POST", f"/internal/v1/gpu-scheduler/leases/{lease_id}/release", retry_body)
+                resp = self._request_raw(
+                    "POST",
+                    f"/internal/v1/gpu-scheduler/leases/{lease_id}/release",
+                    retry_body,
+                    holder_app_id=saved_holder,
+                    lease_id=lease_id,
+                )
                 if resp.status_code == 200:
                     data = resp.json() if resp.content else {}
                     if self._is_confirmed_release_receipt(lease_id, data):
@@ -933,12 +1088,16 @@ class SchedulerLeaseClient:
         lease_ttl_seconds: int = 120,
         runtime_identity: dict | None = None,
         idempotency_key: str | None = None,
+        holder_app_id: str | None = None,
     ) -> dict:
         self.flush_pending_releases()
         ident = runtime_identity or {}
+        eff_holder = (holder_app_id or "").strip()
+        if not eff_holder or eff_holder not in self.operator_lease_proxies:
+            eff_holder = self.holder_app_id
         body: dict[str, object] = {
             "idempotency_key": idempotency_key or f"acq:{parent_task_id}:{attempt_id}:{stage_id}",
-            "holder_app_id": self.holder_app_id,
+            "holder_app_id": eff_holder,
             "consumer_kind": "indextts2",
             "task_id": parent_task_id,
             "attempt_id": attempt_id,
@@ -957,43 +1116,63 @@ class SchedulerLeaseClient:
         visible = ident.get("visible_gpu_uuids")
         if isinstance(visible, list) and visible:
             body["candidate_gpu_uuids"] = [str(u) for u in visible if str(u)]
-        return self._request("POST", "/internal/v1/gpu-scheduler/leases/acquire", body)
+        return self._request("POST", "/internal/v1/gpu-scheduler/leases/acquire", body, holder_app_id=eff_holder)
 
     def get_lease(self, lease_id: str) -> dict:
-        return self._request("GET", f"/internal/v1/gpu-scheduler/leases/{lease_id}")
+        try:
+            return self._request("GET", f"/internal/v1/gpu-scheduler/leases/{lease_id}", lease_id=lease_id)
+        except SchedulerError as exc:
+            if exc.status_code == 404 and self.operator_lease_proxies:
+                for cand_holder in self.operator_lease_proxies:
+                    with contextlib.suppress(SchedulerError):
+                        return self._request(
+                            "GET",
+                            f"/internal/v1/gpu-scheduler/leases/{lease_id}",
+                            holder_app_id=cand_holder,
+                            lease_id=lease_id,
+                        )
+            raise
 
     def list_own_leases(self) -> list[dict]:
         if not self.enabled:
             return []
-        query = urlencode({"holder_app_id": self.holder_app_id})
-        try:
-            resp = self._request_raw("GET", f"/internal/v1/gpu-scheduler/leases?{query}")
-        except Exception:
-            return []
-        if resp.status_code in {404, 405}:
-            return []
-        if resp.status_code >= 400:
-            return []
-        try:
-            data = resp.json() if resp.content else {}
-        except ValueError:
-            return []
-        items = data
-        if isinstance(data, dict):
-            items = data.get("leases") if isinstance(data.get("leases"), list) else data.get("items")
-        if not isinstance(items, list):
-            return []
+        holders = list(self.operator_lease_proxies.keys()) if self.operator_lease_proxies else [self.holder_app_id]
         unsettled = {"queued", "leased", "running", "granted", "draining", "reclaiming"}
         out: list[dict] = []
-        for item in items:
-            if not isinstance(item, dict) or not str(item.get("lease_id") or "").strip():
+        seen: set[str] = set()
+        for target_holder in holders:
+            query = urlencode({"holder_app_id": target_holder})
+            try:
+                resp = self._request_raw(
+                    "GET",
+                    f"/internal/v1/gpu-scheduler/leases?{query}",
+                    holder_app_id=target_holder,
+                )
+            except Exception:
                 continue
-            holder = str(item.get("holder_app_id") or "").strip()
-            if holder and holder != self.holder_app_id:
+            if resp.status_code >= 400:
                 continue
-            state = str(item.get("state") or "").strip().lower()
-            if state in unsettled:
-                out.append(dict(item))
+            try:
+                data = resp.json() if resp.content else {}
+            except ValueError:
+                continue
+            items = data
+            if isinstance(data, dict):
+                items = data.get("leases") if isinstance(data.get("leases"), list) else data.get("items")
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                lid = str(item.get("lease_id") or "").strip() if isinstance(item, dict) else ""
+                if not lid or lid in seen:
+                    continue
+                holder = str(item.get("holder_app_id") or "").strip()
+                if holder and holder != target_holder:
+                    continue
+                self._remember_lease_holder(item, target_holder)
+                state = str(item.get("state") or "").strip().lower()
+                if state in unsettled:
+                    seen.add(lid)
+                    out.append(dict(item))
         return out
 
     def list_pending_release_ids(self) -> list[str]:
@@ -1038,7 +1217,12 @@ class SchedulerLeaseClient:
             body["expected_version"] = int(expected_version)
         if actual_gpus:
             body["actual_gpu_uuids"] = actual_gpus
-        return self._request("POST", f"/internal/v1/gpu-scheduler/leases/{lease_id}/bind-target", body)
+        return self._request(
+            "POST",
+            f"/internal/v1/gpu-scheduler/leases/{lease_id}/bind-target",
+            body,
+            lease_id=lease_id,
+        )
 
     def heartbeat(
         self,
@@ -1060,6 +1244,7 @@ class SchedulerLeaseClient:
             "POST",
             f"/internal/v1/gpu-scheduler/leases/{lease_id}/heartbeat",
             body,
+            lease_id=lease_id,
         )
 
     def release(
@@ -1097,6 +1282,10 @@ class SchedulerLeaseClient:
             if isinstance(val, str) and val and not val.startswith("unknown-"):
                 body[key] = val
         retry_body = {k: v for k, v in body.items() if k != "expected_version"}
+        with self._pending_lock:
+            known_holder = self._lease_holder_by_id.get(lease_id, "")
+        if known_holder:
+            retry_body["_holder_app_id"] = known_holder
         pg_claim_token: str = ""
         pg_payload_version: int = 0
         if self._pending_backend == "postgres":
@@ -1118,7 +1307,13 @@ class SchedulerLeaseClient:
                 self._pending_releases[lease_id] = retry_body
                 self._persist_pending_releases_locked()
         try:
-            resp = self._request_raw("POST", f"/internal/v1/gpu-scheduler/leases/{lease_id}/release", body)
+            resp = self._request_raw(
+                "POST",
+                f"/internal/v1/gpu-scheduler/leases/{lease_id}/release",
+                body,
+                holder_app_id=known_holder,
+                lease_id=lease_id,
+            )
         except Exception as exc:
             if self._pending_backend == "postgres" and pg_claim_token:
                 with contextlib.suppress(Exception):
@@ -1211,7 +1406,7 @@ class SchedulerLeaseClient:
             "X-VF-GPU-Stage-ID": str(lease.get("stage_id") or "indextts2_inference"),
             "X-VF-GPU-Parent-Task-ID": str(parent_task_id),
             "X-VF-GPU-Consumer-Kind": "indextts2",
-            "X-VF-GPU-Holder-App-ID": self.holder_app_id,
+            "X-VF-GPU-Holder-App-ID": str(lease.get("holder_app_id") or self.holder_app_id),
         }
         pod_uid = str(lease.get("pod_uid") or ident.get("pod_uid") or "")
         container_id = str(lease.get("container_id") or ident.get("container_id") or "")

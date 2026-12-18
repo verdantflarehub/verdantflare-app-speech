@@ -13,6 +13,7 @@ func newCosyVoice3Server() *operatorcontrol.Server {
 	}
 	srv := operatorcontrol.NewServer(spec)
 	srv.Runtime = operatorcontrol.NewDefaultRuntimeForwarder(spec.AppID)
+	srv.LeaseProxy = operatorcontrol.NewLeaseProxyFromEnv(spec.AppID, os.Getenv)
 	return srv
 }
 
