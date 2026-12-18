@@ -372,6 +372,15 @@ class Service:
             return self.cosyvoice3_model_hash
         return self.model_hash
 
+    def expected_model_hash_for_voice(self, engine: str = "indextts2") -> str:
+        if engine == "indextts2":
+            return self.model_hash or ""
+        if engine == "cosyvoice3":
+            if self.cosyvoice3_adapter is None and not os.environ.get("COSYVOICE3_OPERATOR_MCP_URL", "").strip():
+                return ""
+            return self.cosyvoice3_model_hash or ""
+        return ""
+
     def adapter_for(self, engine: str = "indextts2"):
         if engine == "cosyvoice3":
             return self.cosyvoice3_adapter
@@ -584,6 +593,10 @@ class Service:
         opened = await self.peers.open(p, pid, args.get("revision_id"), write=action == "create")
         if action == "voices":
             voices = []
+            preferred_hashes = {
+                "indextts2": self.expected_model_hash_for_voice("indextts2"),
+                "cosyvoice3": self.expected_model_hash_for_voice("cosyvoice3"),
+            }
             for asset_ref in self.peers.asset_refs(opened):
                 if self.peers.world is None:
                     break
@@ -594,14 +607,16 @@ class Service:
                 try:
                     profile, voice_source, _ = await self.peers.world_voice(
                         p, opened, {"asset_id": asset_id, "version_id": ver_id},
-                        engine=self.adapter.engine_id, model_manifest_sha256=None, check_boundary=False,
+                        engine=None, model_manifest_sha256=None, check_boundary=False,
+                        preferred_hashes=preferred_hashes,
                     )
+                    expected_hash = self.expected_model_hash_for_voice(profile.get("engine") or "indextts2")
                     voices.append({
                         "voice_source": "world",
                         "world_voice": voice_source["world_voice"],
                         "reference_sha256": voice_source["reference_sha256"],
                         **profile,
-                        "compatible": profile["model_manifest_sha256"] == self.model_hash,
+                        "compatible": bool(expected_hash) and profile["model_manifest_sha256"] == expected_hash,
                     })
                 except Failure as error:
                     if error.retry:
@@ -618,13 +633,14 @@ class Service:
             for file in files:
                 try:
                     profile, sha = await self.peers.profile(p, opened, pid, args["revision_id"], file["content_ref"])
+                    expected_hash = self.expected_model_hash_for_voice(profile.get("engine") or "indextts2")
                     voices.append({
                         "voice_source": "project_candidate",
                         "path": file["path"],
                         "voice_profile": file["content_ref"],
                         "profile_sha256": sha,
                         **profile,
-                        "compatible": profile["model_manifest_sha256"] == self.model_hash,
+                        "compatible": bool(expected_hash) and profile["model_manifest_sha256"] == expected_hash,
                     })
                 except Failure as error:
                     if error.retry:

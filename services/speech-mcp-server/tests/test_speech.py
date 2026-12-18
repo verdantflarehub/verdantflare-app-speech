@@ -666,5 +666,52 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.store.row["state"]["profile"]["engine"], "cosyvoice3")
             self.assertEqual(self.store.row["state"]["profile"]["model_manifest_sha256"], "e" * 64)
 
+    async def test_voices_matches_compatibility_per_engine_and_world_cosy_binding(self):
+        cosy_rt = AsyncMock()
+        cosy_rt.json.return_value = {"ready": True, "model_manifest_sha256": "e" * 64}
+        self.peers.cosyvoice3_runtime = cosy_rt
+        svc_dual = Service(self.store, self.peers, "a" * 64, cosyvoice3_model_hash="e" * 64)
+
+        aid, vid = new_id(), new_id()
+        ref = {k: new_id() for k in ("store_id", "artifact_id", "version_id")}
+        self.peers.asset_refs = lambda _opened: [{"asset_id": aid, "version_id": vid}]
+        self.peers.files = lambda _opened: [
+            {"path": "speech/voices/cosy-en/profile.json", "content_ref": ref},
+            {"path": "speech/voices/index-zh/profile.json", "content_ref": ref},
+            {"path": "speech/voices/stale-cosy/profile.json", "content_ref": ref},
+        ]
+        base_prof = dict(self.row["state"]["profile"])
+        profiles = [
+            (base_prof | {"voice_id": "cosy-en", "engine": "cosyvoice3", "model_manifest_sha256": "e" * 64}, "1" * 64),
+            (base_prof | {"voice_id": "index-zh", "engine": "indextts2", "model_manifest_sha256": "a" * 64}, "2" * 64),
+            (base_prof | {"voice_id": "stale-cosy", "engine": "cosyvoice3", "model_manifest_sha256": "f" * 64}, "3" * 64),
+        ]
+        self.peers.profile.side_effect = list(profiles)
+        world_cosy_prof = base_prof | {"voice_id": "world-cosy", "engine": "cosyvoice3", "model_manifest_sha256": "e" * 64}
+        self.peers.world_voice.return_value = (
+            world_cosy_prof,
+            {"kind": "world", "world_voice": {"asset_id": aid, "version_id": vid}, "reference_sha256": "9" * 64},
+            {},
+        )
+        listed = await svc_dual.call(
+            "speech.voices",
+            {"project_id": self.req["project_id"], "revision_id": self.req["revision_id"]},
+            self.p,
+        )
+        by_id = {v["voice_id"]: v["compatible"] for v in listed["voices"]}
+        self.assertEqual(by_id, {"world-cosy": True, "cosy-en": True, "index-zh": True, "stale-cosy": False})
+
+        # When cosyvoice3 is NOT configured, cosyvoice3 profiles must report compatible=False.
+        self.peers.cosyvoice3_runtime = None
+        svc_index_only = Service(self.store, self.peers, "a" * 64)
+        self.peers.profile.side_effect = list(profiles)
+        listed_single = await svc_index_only.call(
+            "speech.voices",
+            {"project_id": self.req["project_id"], "revision_id": self.req["revision_id"]},
+            self.p,
+        )
+        by_id_single = {v["voice_id"]: v["compatible"] for v in listed_single["voices"]}
+        self.assertEqual(by_id_single, {"world-cosy": False, "cosy-en": False, "index-zh": True, "stale-cosy": False})
+
 
 if __name__ == "__main__": unittest.main()

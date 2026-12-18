@@ -116,14 +116,37 @@ def create_app(root=None, token=None, model_root=None, engine=None, model_hash=N
 
     @app.get("/v1/capabilities")
     def capabilities():
-        asr = getattr(worker.engine, "asr", None)
-        return {"engine": "indextts2", "version": __version__, "model_manifest_sha256": model_hash, "ready": worker.ready,
-                "load_seconds": getattr(worker.engine, "load_seconds", 0.0),
-                "asr_model": ASR_MODEL_ID, "asr_ready": bool(getattr(asr, "ready", False)),
-                "languages": ["zh-CN"], "reference_audio_required": True, "reference_max_seconds": 15,
-                "emotion_inputs": ["emotion_vector", "emotion_text", "emotion_reference"],
-                "emotion_vector_order": ["happy", "angry", "sad", "afraid", "disgusted", "melancholic", "surprised", "calm"],
-                "exact_duration": False, "nonverbal_performance": False, "rvc": False, "max_concurrent_inference": 1}
+        eng = worker.engine
+        asr = getattr(eng, "asr", None)
+        engine_name = str(getattr(eng, "engine_id", "") or "indextts2")
+        langs = list(getattr(eng, "supported_languages", None) or ["zh-CN"])
+        emo_inputs = list(
+            getattr(eng, "emotion_inputs", None)
+            or ["emotion_vector", "emotion_text", "emotion_reference"]
+        )
+        payload = {
+            "engine": engine_name,
+            "version": __version__,
+            "model_manifest_sha256": model_hash,
+            "ready": worker.ready,
+            "load_seconds": getattr(eng, "load_seconds", 0.0),
+            "asr_model": ASR_MODEL_ID,
+            "asr_ready": bool(getattr(asr, "ready", False)),
+            "languages": langs,
+            "reference_audio_required": True,
+            "reference_max_seconds": 15,
+            "emotion_inputs": emo_inputs,
+            "exact_duration": False,
+            "nonverbal_performance": False,
+            "rvc": False,
+            "max_concurrent_inference": 1,
+        }
+        if "emotion_vector" in emo_inputs:
+            payload["emotion_vector_order"] = list(
+                getattr(eng, "emotion_vector_order", None)
+                or ["happy", "angry", "sad", "afraid", "disgusted", "melancholic", "surprised", "calm"]
+            )
+        return payload
 
     @app.put("/v1/references/{checksum}")
     async def reference(checksum: str, request: Request):

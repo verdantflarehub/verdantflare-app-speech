@@ -243,6 +243,30 @@ class InternalAPI(Fixture):
                                    headers=self.headers | {"Content-Type": "audio/wav", "Content-Encoding": "gzip"})
         self.assertEqual(response.status_code, 400)
 
+    def test_custom_engine_capabilities_reflected_on_fastapi_route(self):
+        class CosyStub:
+            engine_id = "cosyvoice3"
+            supported_languages = ["zh-CN", "yue-HK", "ja-JP", "ko-KR", "en-US"]
+            emotion_inputs = ["emotion_text"]
+            load_seconds = 1.25
+
+        cosy_root = self.root / "cosy"
+        cosy_root.mkdir(parents=True, exist_ok=True)
+        cosy_app = create_app(
+            root=cosy_root,
+            token=TOKEN,
+            model_hash="e" * 64,
+            engine=CosyStub(),
+            start_worker=False,
+        )
+        with TestClient(cosy_app) as c:
+            caps = c.get("/v1/capabilities", headers=self.headers).json()
+            self.assertEqual(caps["engine"], "cosyvoice3")
+            self.assertEqual(caps["model_manifest_sha256"], "e" * 64)
+            self.assertEqual(caps["languages"], ["zh-CN", "yue-HK", "ja-JP", "ko-KR", "en-US"])
+            self.assertEqual(caps["emotion_inputs"], ["emotion_text"])
+            self.assertNotIn("emotion_vector_order", caps)
+
 
 class ModelIntegrity(Fixture):
     def test_fixed_manifest_and_file_integrity(self):

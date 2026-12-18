@@ -247,7 +247,16 @@ class Peers:
         doc = validate("lexicon", strict_json(raw))
         return doc, digest(raw)
 
-    async def world_voice(self, p, opened, world_ref, engine="indextts2", model_manifest_sha256=None, check_boundary=True):
+    async def world_voice(
+        self,
+        p,
+        opened,
+        world_ref,
+        engine: str | None = "indextts2",
+        model_manifest_sha256=None,
+        check_boundary=True,
+        preferred_hashes: dict[str, str] | None = None,
+    ):
         validate("world_voice", world_ref)
         asset_id = world_ref["asset_id"]
         version_id = world_ref.get("version_id") or world_ref.get("asset_version_id")
@@ -275,24 +284,40 @@ class Peers:
         ref_entry = by_path.get(ref_path)
         if not ref_entry or not ref_entry.get("content_ref"):
             raise Failure("invalid_reference_voice", 400)
-        binding = next(
-            (b for b in rv_doc["engines"]
-             if b.get("service_id") == "speech" and b.get("engine") == engine and b.get("result") == "passed"),
-            None,
-        )
-        if binding is None and engine == "cosyvoice3":
-            fallback_speech = next(
-                (b for b in rv_doc["engines"]
-                 if b.get("service_id") == "speech" and b.get("engine") == "indextts2" and b.get("result") == "passed"),
+        passed_speech = [
+            b for b in rv_doc["engines"]
+            if b.get("service_id") == "speech" and b.get("result") == "passed"
+        ]
+        if engine is None:
+            prefs = preferred_hashes or {}
+            binding = next(
+                (
+                    b for b in passed_speech
+                    if prefs.get(str(b.get("engine") or ""))
+                    and b.get("model_manifest_sha256") == prefs.get(str(b.get("engine") or ""))
+                ),
                 None,
             )
-            if fallback_speech is not None and model_manifest_sha256:
-                binding = {
-                    "service_id": "speech",
-                    "engine": "cosyvoice3",
-                    "model_manifest_sha256": model_manifest_sha256,
-                    "result": "passed",
-                }
+            if binding is None:
+                binding = next(
+                    (b for b in passed_speech if prefs.get(str(b.get("engine") or ""))),
+                    None,
+                )
+            if binding is None and passed_speech:
+                binding = passed_speech[0]
+            resolved_engine = str(binding.get("engine") or "indextts2") if binding is not None else "indextts2"
+        else:
+            resolved_engine = engine
+            binding = next((b for b in passed_speech if b.get("engine") == engine), None)
+            if binding is None and engine == "cosyvoice3":
+                fallback_speech = next((b for b in passed_speech if b.get("engine") == "indextts2"), None)
+                if fallback_speech is not None and model_manifest_sha256:
+                    binding = {
+                        "service_id": "speech",
+                        "engine": "cosyvoice3",
+                        "model_manifest_sha256": model_manifest_sha256,
+                        "result": "passed",
+                    }
         if binding is None:
             raise Failure("unverified_voice_engine", 400)
         if model_manifest_sha256 and binding["model_manifest_sha256"] != model_manifest_sha256:
@@ -303,7 +328,7 @@ class Peers:
             "voice_id": voice_id,
             "label": rv_doc["label"],
             "speaker": rv_doc["speaker"],
-            "engine": engine,
+            "engine": resolved_engine,
             "model_manifest_sha256": binding["model_manifest_sha256"],
             "reference": {
                 "content_ref": ref_entry["content_ref"],
