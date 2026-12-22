@@ -70,7 +70,21 @@
 #studio #scRecent button:hover,#studio #scRecent button.active{border-color:var(--accent);background:var(--accent-soft)}
 #scRecent span{white-space:nowrap;text-overflow:ellipsis;overflow:hidden;flex:1}
 #scRecent small{white-space:nowrap}
-@media(max-width:850px){#studio{grid-template-columns:minmax(0,1fr)}.sc-nav{gap:0}.sc-output>.sc-line{flex-wrap:wrap}}
+@media(min-width:921px){
+  html[data-embedded=true]:has(#studio:not([hidden])),
+  html[data-embedded=true] body:has(#studio:not([hidden])){padding-bottom:0!important}
+  html[data-embedded=true] #speechAppRoot:has(#studio:not([hidden])){
+    display:grid;grid-template-rows:auto minmax(0,1fr);
+    height:max(480px,var(--vf-creator-height,calc(100dvh - 72px)));
+  }
+  #studio{height:100%;min-height:0;grid-template-rows:minmax(0,1fr)}
+  #studio>*{min-height:0;overflow-y:auto;scrollbar-width:thin;overscroll-behavior:contain}
+  #studio>*>*{flex-shrink:0}
+  #studio footer{bottom:-15px;margin-bottom:-15px;padding-bottom:15px}
+  #scWave{height:clamp(116px,18dvh,280px)}
+  #studio #scRecent{max-height:none;overflow:visible}
+}
+@media(max-width:920px){#studio{grid-template-columns:minmax(0,1fr)}.sc-nav{gap:0}.sc-output>.sc-line{flex-wrap:wrap}}
 @media(max-width:480px){#studio>*{padding:10px}.sc-player{padding:12px}#scVolume{width:68px}}
 
 #tasks .toolbar{gap:8px;padding-bottom:6px;margin-bottom:6px}
