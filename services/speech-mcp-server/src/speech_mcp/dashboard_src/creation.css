@@ -74,9 +74,21 @@
 @media(max-width:480px){#studio>*{padding:10px}.sc-player{padding:12px}#scVolume{width:68px}}
 
 #tasks .toolbar{gap:8px;padding-bottom:6px;margin-bottom:6px}
-#tasks .toolbar select{max-width:148px;min-width:0}
-#tasks .search-wrap{width:224px}
+#tasks .toolbar select{width:clamp(106px,8vw,148px);min-width:0}
+#tasks .toolbar #review{width:126px}
+#tasks .search-wrap{width:clamp(180px,15vw,224px)}
 #tasks .toolbar .search-wrap input{width:100%;min-width:0}
 #tasks .sync-meta{gap:6px}
 #tasks .statuses{margin-bottom:10px}
-@media(max-width:1240px){#tasks .toolbar #syncText:not(.error){display:none}}
+@media(max-width:1580px){#tasks .toolbar #syncText:not(.error){display:none}}
+@media(max-width:1320px){
+  #tasks .toolbar .search-wrap{flex:2 1 180px}
+  #tasks .toolbar select{flex:1 1 102px}
+  #tasks .toolbar #review{flex-basis:126px}
+  #tasks .toolbar .media-new{margin-left:auto}
+  #tasks .toolbar .switch{margin-left:0}
+}
+@media(max-width:610px){
+  #tasks .toolbar .search-wrap{flex-basis:100%}
+  #tasks .toolbar .sync-meta{justify-content:flex-end;margin-left:auto}
+}
