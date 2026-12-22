@@ -1,6 +1,47 @@
 // Bound to one Dashboard instance. The host resolves the project and every byte transfer.
+// CSS allocates spare height. The handle adds a minimum only; it never pins
+// the rest of the form or prevents a larger viewport from filling the panel.
+function fitWritingArea(input) {
+  const grip = input.ownerDocument.createElement('button')
+  grip.type = 'button'
+  grip.className = 'write-grip'
+  grip.title = '拖动或用上下键调整高度，双击或按 Home 恢复自适应'
+  grip.setAttribute('aria-label', grip.title)
+  input.classList.add('write-main')
+  input.after(grip)
+  let drag
+  const resize = height => {
+    const value = Math.min(3000, Math.round(height))
+    if (value <= 96) input.style.removeProperty('--write-min')
+    else input.style.setProperty('--write-min', value + 'px')
+    grip.textContent = value > 96 ? '恢复自适应' : ''
+  }
+  grip.onpointerdown = event => {
+    if (event.button !== 0) return
+    drag = { start: event.clientY, height: input.offsetHeight }
+    grip.setPointerCapture(event.pointerId)
+  }
+  grip.onpointermove = event => {
+    if (drag && Math.abs(event.clientY - drag.start) > 3) {
+      drag.moved = true
+      resize(drag.height + event.clientY - drag.start)
+    }
+  }
+  grip.onlostpointercapture = () => { drag = null }
+  grip.onpointerup = () => { if (drag && !drag.moved) resize(0) }
+  grip.ondblclick = () => resize(0)
+  grip.onkeydown = e => {
+    if (['ArrowDown','ArrowUp','Home','Enter',' '].includes(e.key)) {
+      e.preventDefault()
+      resize(e.key === 'ArrowDown' ? input.offsetHeight + 48 : e.key === 'ArrowUp' ? input.offsetHeight - 48 : 0)
+    }
+  }
+}
 function createSpeechStudio(root, sdk) {
   const el = name => root.querySelector("#sc" + name);
+  fitWritingArea(el("Text"));
+  let currentEngine, stale = true;
+  const settings = new Map();
   const player = el("Audio");
   const modelNames = { indextts2: "IndexTTS 2", cosyvoice3: "CosyVoice 3" };
   const languages = { "zh-CN": "普通话", "yue-HK": "粤语", "en-US": "英语", "ja-JP": "日语", "ko-KR": "韩语" };
@@ -23,11 +64,11 @@ function createSpeechStudio(root, sdk) {
     const m = model();
     const chars = Array.from(el("Text").value).length;
     const limit = m?.limit || 300;
-    el("Text").maxLength = limit;
+
     el("Size").textContent = chars + " / " + limit;
     el("NoteSize").textContent = Array.from(el("Note").value).length + " / 200";
     el("Summary").textContent = (languages[el("Lang").value] || "本地") + " · 1 条";
-    el("Generate").disabled = busy || pending || !m || !el("Voice").value || !el("Text").value.trim() || chars > limit;
+    el("Generate").disabled = busy || stale || pending || !m || !el("Lang").value || !el("Voice").value || !el("Text").value.trim() || chars > limit;
     el("Generate").textContent = pending ? "等待回执" : "生成配音";
     el("Listen").disabled = busy || !el("Voice").value;
     el("Note").disabled = Boolean(emotionId);
@@ -52,10 +93,14 @@ function createSpeechStudio(root, sdk) {
   }
   async function refreshCatalog(id) {
     const current = epoch;
+    stale = true;
     const response = await call("catalog");
     if (current !== epoch) return;
     catalog = response;
     options(el("Engine"), catalog.engines.map(m => [m.engine, modelNames[m.engine] || m.engine]));
+    stale = false;
+    currentEngine = model()?.engine;
+    if (!model()?.emotion) emotionId = undefined;
     fillVoice(id);
     if (!model()) message("当前没有可用的本地模型，请先检查「模型」。", true);
   }
@@ -240,13 +285,26 @@ function schedule() {
     }, "未能确认提交，请点「刷新」核对任务，不要重复提交。");
   };
   el("Text").oninput = el("Note").oninput = el("Lang").onchange = sync;
-  el("Engine").onchange = () => { emotionId = undefined; fillVoice(); };
+  el("Engine").onchange = () => {
+    const next = model();
+    if (emotionId && !next?.emotion && !confirm("新模型不支持情绪音频。暂存当前选择并切换？")) {
+      el("Engine").value = currentEngine;
+      return;
+    }
+    settings.set(currentEngine, {voice:el("Voice").value, lang:el("Lang").value, emotionId, alpha:el("Alpha").value});
+    currentEngine = next?.engine;
+    const saved = settings.get(currentEngine);
+    emotionId = next?.emotion && !el("Note").value.trim() ? saved?.emotionId : undefined;
+    el("Alpha").value = saved?.alpha ?? "0.6";
+    fillVoice(saved?.voice);
+    if (next?.languages.includes(saved?.lang)) el("Lang").value = saved.lang;
+    sync();
+  };
   el("Add").onclick = () => { el("Importer").hidden = !el("Importer").hidden; if (!el("Importer").hidden) el("Label").focus(); };
   el("Upload").onclick = () => add("voice");
   el("Emotion").onclick = () => add("emotion");
   el("Listen").onclick = () => run(() => listen(null));
   el("Detail").onclick = () => { if (selected) applyRoute("/tasks/" + selected.taskId, true); };
-  el("History").onclick = () => applyRoute("/tasks", true);
   el("Help").onclick = () => {
     el("Guide").hidden = !el("Guide").hidden;
     el("Help").setAttribute("aria-expanded", String(!el("Guide").hidden));

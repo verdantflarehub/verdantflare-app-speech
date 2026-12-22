@@ -36,12 +36,14 @@
 
     <main class="studio-app-content">
       <section id="studio" hidden aria-label="音频创作">
-        <div class="sc-controls">
+        <div class="sc-controls writing-stack">
           <div class="sc-line"><h2>音频创作</h2><span class="sc-chip">个人创作空间</span></div>
           <div class="sc-modes" aria-label="创作方式"><strong>配音</strong><button disabled>变声</button><button disabled>翻译</button><button disabled>音效</button></div>
           <button id="scEmotion" class="sc-drop"><span>↑　添加参考音频</span><small>情绪 · 可选</small></button>
-          <label class="sc-box">台词<textarea id="scText" rows="4" maxlength="300" placeholder="输入要朗读的对白或旁白…"></textarea><small id="scSize"></small></label>
           <label class="sc-field">模型<select id="scEngine" aria-label="模型"></select></label>
+          <div class="sc-line">渠道 <small>本地 · 按需加载</small></div>
+          <label class="sc-line" for="scText">台词<small id="scSize"></small></label>
+          <textarea id="scText" rows="4" placeholder="输入要朗读的对白或旁白…"></textarea>
           <div class="sc-field">声线<select id="scVoice" aria-label="声线"></select>
             <button id="scListen" title="试听声线" aria-label="试听声线">▷</button><button id="scAdd" title="添加声线" aria-label="添加声线">＋</button></div>
           <div id="scImporter" hidden>
@@ -49,7 +51,6 @@
             <p>请使用有权使用的清晰人声。单声道 PCM WAV，3–15 秒，最大 2 MB。</p>
             <button id="scUpload">选择文件并保存</button>
           </div>
-          <div class="sc-line">候选数量 <small>每次 1 条</small></div>
           <label class="sc-box">表演提示<textarea id="scNote" maxlength="200" rows="2" placeholder="例如：放轻声音，像在说一个秘密。"></textarea><small id="scNoteSize">0 / 200</small></label>
           <details><summary>高级设置</summary><label class="sc-line">语言<select id="scLang"></select></label>
             <label id="scAlphaRow" hidden>情绪强度 <input id="scAlpha" type="range" min=".1" max="1" step=".1" value=".6"></label>
@@ -59,7 +60,7 @@
         </div>
         <div class="sc-output">
           <div class="sc-line"><h2>试听</h2><div class="sc-nav">
-            <button id="scDetail" disabled>查看详情</button><button id="scHistory">历史记录</button><button id="scHelp" aria-expanded="false">使用指南</button></div></div>
+            <button id="scDetail" disabled>查看详情</button><button id="scHelp" aria-expanded="false">使用指南</button></div></div>
           <p id="scGuide" hidden>选择本地模型，添加有权使用的声线，输入台词后生成。表演提示和情绪参考二选一。提交成功后可以离开，稍后在「我的作品」试听。当前仅支持配音。</p>
           <div class="sc-player">
             <h3 id="scTitle">从一段台词开始</h3>

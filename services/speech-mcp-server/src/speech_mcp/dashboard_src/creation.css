@@ -15,7 +15,7 @@
 @media(max-width:500px){.media-head .media-tabs{width:100%}.media-head .media-tabs .media-tab{flex:1;padding:0 5px;gap:4px}}
 #speechAppRoot [hidden]{display:none!important}
 #speechAppRoot .media-new{background:#34d6a2;color:#06241a;border:0}
-#studio{display:grid;grid-template-columns:clamp(328px,31%,386px) minmax(0,1fr);gap:12px;align-items:stretch;line-height:1.5;font-size:13px}
+#studio{display:grid;grid-template-columns:clamp(352px,32%,452px) minmax(0,1fr);gap:12px;align-items:stretch;line-height:1.5;font-size:13px}
 #studio>*{min-width:0;display:flex;flex-direction:column;gap:12px;padding:15px;border:1px solid var(--line);border-radius:11px;background:var(--panel);box-shadow:inset 0 1px rgb(255 255 255 / .035),0 3px 10px #00000008}
 #studio h2{font-size:14px;letter-spacing:.02em;margin:0}
 #studio p{margin:3px 0;line-height:1.75;color:var(--muted);font-size:12px}
@@ -106,3 +106,29 @@
   #tasks .toolbar .search-wrap{flex-basis:100%}
   #tasks .toolbar .sync-meta{justify-content:flex-end;margin-left:auto}
 }
+
+.writing-stack {display:flex;flex-direction:column;min-height:0;overflow-y:auto;scrollbar-width:thin}
+.writing-stack > * {flex:none;min-width:0}
+.writing-stack textarea.write-main {
+  flex:1 0 96px;min-height:var(--write-min,96px);resize:none;width:100%;margin:0;
+  line-height:1.65;padding:10px 12px;box-shadow:inset 0 2px 8px #0001;
+}
+.writing-stack button.write-grip {
+  position:relative;display:flex;align-items:center;justify-content:flex-end;
+  align-self:stretch;cursor:ns-resize;touch-action:none;color:inherit;
+  background:transparent;box-shadow:none;border:none;padding:0;height:15px;min-height:15px;
+  font-size:10px;line-height:1;opacity:.72;margin:0;
+}
+.writing-stack .write-grip::before {
+  content:"";position:absolute;left:calc(50% - 14px);width:28px;
+  border-block:1px solid currentColor;height:4px;opacity:.65;
+}
+.writing-stack .write-grip:is(:focus-visible,:hover) {opacity:1;color:var(--green,#29bd95)}
+@media(max-width:920px){.writing-stack textarea.write-main{flex:0 0 124px}}
+#studio .sc-controls{gap:9px}
+#studio #scText{min-height:var(--write-min,96px);resize:none;padding:10px;background:var(--subtle);border:1px solid var(--line);border-radius:8px}
+#studio #scText:focus{border-color:var(--accent)}
+#studio button.write-grip{margin-block:-8px;min-height:15px;background:none;border:0;box-shadow:none}
+#studio .sc-field select{min-width:0;width:0}
+#studio #scNote{resize:none}
+#studio .sc-controls footer{z-index:1}
