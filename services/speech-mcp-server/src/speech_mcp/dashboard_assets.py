@@ -45,7 +45,7 @@ def build_bundle(version=None):
             "sdkMajor": 1,
             "minimumSdkVersion": "1.2.0",
             "requiredCapabilities": ["app.request", "context.read"],
-            "optionalCapabilities": ["navigation.openApp", "speech.creation"],
+            "optionalCapabilities": ["navigation.openApp", "navigation.request", "speech.creation"],
             "appApiPolicyRef": "speech-mcp-dashboard-v1",
             "keepAlive": False,
         },

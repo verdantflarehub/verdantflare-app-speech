@@ -79,18 +79,6 @@
         </div>
       </section>
       <section id="tasks">
-        <div class="task-actions">
-          <div class="sync-meta">
-            <span id="syncText" class="num">刚刚同步 · 自动刷新</span>
-            <button type="button" id="refreshTasks" aria-label="刷新任务">↻ 刷新</button>
-            <details class="duration-note">
-              <summary id="avgDurationSummary" class="num">平均耗时 — ⓘ</summary>
-              <p>含 GPU Lease 排队、冷启动加载与实际推理耗时（queue_seconds + load_seconds + inference_seconds）。</p>
-            </details>
-          </div>
-          <button type="button" class="media-new" id="newSpeech" data-route="/studio" hidden>＋ 创建音频</button>
-        </div>
-
         <div class="toolbar">
           <label class="search-wrap">
             <span aria-hidden="true">⌕</span>
@@ -113,8 +101,16 @@
             <button type="button" class="active" data-view="gallery">画廊</button>
             <button type="button" data-view="table">列表</button>
           </div>
+          <div class="sync-meta">
+            <span id="syncText" class="num">刚刚同步 · 自动刷新</span>
+            <button type="button" id="refreshTasks" aria-label="刷新任务">↻ 刷新</button>
+            <details class="duration-note">
+              <summary id="avgDurationSummary" class="num">平均耗时 — ⓘ</summary>
+              <p>含 GPU Lease 排队、冷启动加载与实际推理耗时（queue_seconds + load_seconds + inference_seconds）。</p>
+            </details>
+          </div>
+          <button type="button" class="media-new" id="newSpeech" data-route="/studio" hidden>＋ 创建音频</button>
         </div>
-
         <div class="statuses" id="statuses"></div>
         <div id="gallery" class="gallery" data-roving-grid="true"></div>
         <div id="table" class="table-wrap" hidden></div>

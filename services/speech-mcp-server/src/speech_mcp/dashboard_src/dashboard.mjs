@@ -922,6 +922,7 @@ function handleBackoffError() {
   const banner = $("#backoffBanner");
   if (!banner) return;
   banner.hidden = false;
+  $("#syncText").classList.add("error");
   $("#syncText").textContent = "同步受阻，显示最近一次可信数据";
   if (state.backoffAttempt <= 3) {
     banner.dataset.breaker = "retry";
@@ -943,6 +944,7 @@ function clearBackoff() {
     banner.hidden = true;
     delete banner.dataset.breaker;
   }
+  $("#syncText").classList.remove("error");
   $("#syncText").textContent = "刚刚同步 · 自动刷新";
 }
 
@@ -1026,7 +1028,12 @@ function applyRoute(rawPath, pushToHost = false) {
   state.routePath = path;
   if (pushToHost) {
     if (state.sdk) {
-      void state.sdk.navigation.request({ target: "app", path }).catch(() => {});
+      // Older Speech installations declare openApp but not navigation.request.
+      // Stay within this installation's canonical paths, even on an older binding.
+      void state.sdk.navigation.request({ target: "app", path }).catch(error => {
+        if (error?.message !== "CAPABILITY_DENIED" || state.disposed || state.routePath !== path) return;
+        return state.sdk.capabilities.call("navigation.openApp", { appId: "speech-mcp", path });
+      }).catch(() => {});
     } else {
       window.location.hash = "#" + path;
     }

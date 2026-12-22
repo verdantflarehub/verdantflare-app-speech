@@ -640,7 +640,7 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
             decl_resp = await client.get("/internal/dashboard-declaration", headers=headers)
             self.assertEqual(decl_resp.status_code, 200)
             decl_json = decl_resp.json()
-            self.assertEqual(decl_json["dashboard"]["optionalCapabilities"], ["navigation.openApp", "speech.creation"])
+            self.assertEqual(decl_json["dashboard"]["optionalCapabilities"], ["navigation.openApp", "navigation.request", "speech.creation"])
             self.assertNotIn("navigation.open", decl_json["dashboard"]["optionalCapabilities"])
 
             mjs_resp = await client.get("/internal/dashboard/assets/dashboard.mjs", headers=headers)

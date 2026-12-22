@@ -72,3 +72,11 @@
 #scRecent small{white-space:nowrap}
 @media(max-width:850px){#studio{grid-template-columns:minmax(0,1fr)}.sc-nav{gap:0}.sc-output>.sc-line{flex-wrap:wrap}}
 @media(max-width:480px){#studio>*{padding:10px}.sc-player{padding:12px}#scVolume{width:68px}}
+
+#tasks .toolbar{gap:8px;padding-bottom:6px;margin-bottom:6px}
+#tasks .toolbar select{max-width:148px;min-width:0}
+#tasks .search-wrap{width:224px}
+#tasks .toolbar .search-wrap input{width:100%;min-width:0}
+#tasks .sync-meta{gap:6px}
+#tasks .statuses{margin-bottom:10px}
+@media(max-width:1240px){#tasks .toolbar #syncText:not(.error){display:none}}
