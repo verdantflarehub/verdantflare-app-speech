@@ -648,9 +648,14 @@ class Service:
                     voices.append({"voice_source": "project_candidate", "path": file["path"], "error": error.code})
             return {"project_id": pid, "revision_id": args["revision_id"], "voices": voices}
         if action in ("status", "result"):
-            row = await asyncio.to_thread(self.store.get, p, pid, args["task_id"])
+            if action == "status" and "idempotency_key" in args:
+                row = await asyncio.to_thread(self.store.by_key, p, pid, args["idempotency_key"])
+                if not row:
+                    raise TaskNotFound("task_not_found", 404)
+            else:
+                row = await asyncio.to_thread(self.store.get, p, pid, args["task_id"])
             if self.is_row_nsfw(row):
-                raise TaskNotFound(f"NOT_FOUND: {args['task_id']}")
+                raise TaskNotFound("task_not_found", 404)
             if action == "result" and row["status"] != "succeeded":
                 raise Failure("result_not_ready", 409)
             return public(row, filter_nsfw_outputs=self.active_ratings())

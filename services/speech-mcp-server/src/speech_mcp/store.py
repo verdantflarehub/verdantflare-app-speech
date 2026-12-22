@@ -25,10 +25,13 @@ class Store:
         with self.connect() as c:
             c.execute("SELECT task_id FROM speech_tasks LIMIT 0")
 
-    def existing(self, p, req):
+    def by_key(self, p, project_id, key):
         with self.connect() as c:
-            row = c.execute("SELECT * FROM speech_tasks WHERE scope=%s AND idem=%s",
-                            (scope(p, req["project_id"]), req["idempotency_key"])).fetchone()
+            return c.execute("SELECT * FROM speech_tasks WHERE scope=%s AND idem=%s",
+                             (scope(p, project_id), key)).fetchone()
+
+    def existing(self, p, req):
+        row = self.by_key(p, req["project_id"], req["idempotency_key"])
         if row and row["input_hash"] != digest(canonical(req).encode()):
             raise Failure("idempotency_conflict", 409)
         return row

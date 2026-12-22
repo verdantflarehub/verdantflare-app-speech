@@ -1,0 +1,279 @@
+// Bound to one Dashboard instance. The host resolves the project and every byte transfer.
+function createSpeechStudio(root, sdk) {
+  const el = name => root.querySelector("#sc" + name);
+  const player = el("Audio");
+  const modelNames = { indextts2: "IndexTTS 2", cosyvoice3: "CosyVoice 3" };
+  const languages = { "zh-CN": "普通话", "yue-HK": "粤语", "en-US": "英语", "ja-JP": "日语", "ko-KR": "韩语" };
+  let catalog = { engines: [], voices: [] };
+  let visible = false, busy = false, epoch = 0, playback = 0, timer, selected, emotionId, pending = false;
+  const call = (action, input = {}) => sdk.capabilities.call("speech.creation", { action, ...input });
+  const model = () => catalog.engines.find(e => e.engine === el("Engine").value);
+  const label = t => state.tasks.find(i => i.task_id === t.taskId)?.text || t.title || "个人配音";
+  const time = n => [Math.floor(n / 60), Math.floor(n % 60)].map(x => String(x).padStart(2, "0")).join(":");
+  const status = t => STATUS_TABS.find(x => x.key === t.status)?.label || "待核对";
+  const message = (s, error = false) => {
+    el("Message").textContent = s;
+    el("Message").dataset.error = String(error);
+  };
+  const options = (select, items, previous = select.value) => {
+    select.innerHTML = items.map(([value, name]) => `<option value="${esc(value)}">${esc(name)}</option>`).join("");
+    if (items.some(([key]) => key === previous)) select.value = previous;
+  };
+  function sync() {
+    const m = model();
+    const chars = Array.from(el("Text").value).length;
+    const limit = m?.limit || 300;
+    el("Text").maxLength = limit;
+    el("Size").textContent = chars + " / " + limit;
+    el("NoteSize").textContent = Array.from(el("Note").value).length + " / 200";
+    el("Summary").textContent = (languages[el("Lang").value] || "本地") + " · 1 条";
+    el("Generate").disabled = busy || pending || !m || !el("Voice").value || !el("Text").value.trim() || chars > limit;
+    el("Generate").textContent = pending ? "等待回执" : "生成配音";
+    el("Listen").disabled = busy || !el("Voice").value;
+    el("Note").disabled = Boolean(emotionId);
+    el("Emotion").disabled = busy || !m?.emotion || Boolean(el("Note").value.trim());
+    el("Emotion").hidden = !m?.emotion;
+    el("Emotion").querySelector("span").textContent = emotionId ? "已添加情绪参考 · 移除" : "↑　添加参考音频";
+    el("AlphaRow").hidden = !emotionId;
+    el("Upload").disabled = busy || !m;
+    el("Add").disabled = busy || !m;
+    el("Engine").disabled = busy || !m;
+    el("Voice").disabled = busy || !el("Voice").value;
+    el("Refresh").disabled = busy;
+    el("Detail").disabled = !selected;
+  }
+  function fillVoice(id) {
+    const m = model();
+    options(el("Lang"), (m?.languages || []).map(l => [l, languages[l] || l]));
+    const list = catalog.voices.filter(v => v.engine === m?.engine).map(v => [v.id, v.label]);
+    options(el("Voice"), list.length ? list : [["", "添加第一条声线"]], id);
+    el("Importer").hidden = !m || Boolean(list.length);
+    sync();
+  }
+  async function refreshCatalog(id) {
+    const current = epoch;
+    const response = await call("catalog");
+    if (current !== epoch) return;
+    catalog = response;
+    options(el("Engine"), catalog.engines.map(m => [m.engine, modelNames[m.engine] || m.engine]));
+    fillVoice(id);
+    if (!model()) message("当前没有可用的本地模型，请先检查「模型」。", true);
+  }
+  function clock() {
+    const duration = player.duration || 0;
+    const pos = duration ? player.currentTime / duration : 0;
+    el("Seek").value = pos;
+    el("Cursor").style.left = (100 * pos) + "%";
+    const bars = el("Bars").children;
+    for (let i = 0; i < bars.length; i++) bars[i].classList.toggle("heard", i < pos * bars.length);
+    el("Clock").textContent = time(player.currentTime) + " / " + time(duration);
+  }
+  player.ontimeupdate = clock;
+  player.onloadedmetadata = () => {
+    el("Ticks").innerHTML = [0, 1, 2, 3, 4].map(i => "<span>" + time(player.duration * i / 4) + "</span>").join("");
+    el("Play").disabled = el("Seek").disabled = false;
+    clock();
+  };
+  player.onplay = () => { el("Play").textContent = "Ⅱ"; el("Play").ariaLabel = "暂停"; };
+  player.onpause = () => { el("Play").textContent = "▶"; el("Play").ariaLabel = "播放"; };
+  player.volume = Number(el("Volume").value);
+  el("Play").onclick = () => player.paused ? player.play().catch(() => message("请重新载入音频。", true)) : player.pause();
+  el("Volume").oninput = e => { player.volume = Number(e.target.value); };
+  el("Seek").oninput = e => { player.currentTime = Number(e.target.value) * player.duration; };
+  function stop() {
+    playback++;
+    player.pause();
+    player.removeAttribute("src");
+    player.load();
+    el("Play").disabled = el("Seek").disabled = true;
+    el("Download").hidden = true;
+    el("Download").removeAttribute("href");
+    el("Versions").hidden = true;
+    el("Bars").replaceChildren();
+    el("Ticks").replaceChildren();
+    clock();
+  }
+  async function waveform(url, ticket) {
+    const context = new OfflineAudioContext(1, 1, 16000);
+    const bytes = Uint8Array.from(atob(url.split(",")[1]), c => c.charCodeAt(0));
+    const data = (await context.decodeAudioData(bytes.buffer)).getChannelData(0);
+    if (ticket !== playback) return;
+    const step = Math.ceil(data.length / 192);
+    const peaks = [];
+    for (let i = 0; i < data.length; i += step) {
+      let peak = 0;
+      for (let j = i; j < Math.min(i + step, data.length); j++) peak = Math.max(peak, Math.abs(data[j]));
+      peaks.push(peak);
+    }
+    const scale = 90 / Math.max(...peaks, .01);
+    el("Bars").innerHTML = peaks.map(x => `<b style="height:${Math.max(2, x * scale)}%"></b>`).join("");
+    clock();
+  }
+
+async function listen(task, version = "original") {
+    stop();
+    const ticket = playback;
+    selected = task;
+    el("Title").textContent = task ? label(task) : el("Voice").selectedOptions[0].textContent;
+    el("Caption").textContent = "正在读取音频…";
+    const { url } = task ? await call("result", { taskId: task.taskId, version }) :
+      await call("preview", { voiceId: el("Voice").value });
+    if (ticket !== playback || !visible) return;
+    player.src = url;
+    const name = version === "original" ? "原始音频" : "剪辑版";
+    el("Caption").textContent = task ? name + " · " + new Date(task.createdAt).toLocaleString() : "声线参考 · 试听";
+    if (task) {
+      el("Download").href = url;
+      el("Download").download = "speech-" + task.taskId.slice(-8) + "-" + version + ".wav";
+      el("Download").hidden = el("Versions").hidden = false;
+      el("Versions").querySelectorAll("button").forEach(b => b.classList.toggle("active", b.dataset.version === version));
+    } else {
+      player.play().catch(() => {});
+    }
+    await waveform(url, ticket).catch(() => {});
+    sync();
+  }
+
+function schedule() {
+    clearTimeout(timer);
+    if (visible) timer = setTimeout(() => {
+      if (busy) schedule();
+      else run(() => history(false));
+    }, 5000);
+  }
+  async function history(restore) {
+    const ticket = epoch;
+    if (restore || pending) {
+      try {
+        const recovered = await call("status");
+        if (ticket !== epoch) return;
+        pending = false;
+        if (recovered) selected = recovered;
+      } catch {
+        pending = true;
+        message("上次提交尚未核对，请刷新记录。不会自动重发。", true);
+      }
+    }
+    const { tasks } = await call("history");
+    if (ticket !== epoch) return;
+    el("Recent").innerHTML = tasks.length ? tasks.map((t, index) =>
+      `<button data-take="${index}" class="${selected?.taskId === t.taskId ? "active" : ""}"><span>${esc(label(t))}</span><small>${esc(status(t))} · ${esc(new Date(t.createdAt).toLocaleTimeString())}</small></button>`
+    ).join("") : "<p>个人创作空间还没有配音。</p>";
+    el("Recent").querySelectorAll("button").forEach(b => {
+      b.onclick = () => run(() => display(tasks[Number(b.dataset.take)]));
+    });
+    const updated = tasks.find(t => t.taskId === selected?.taskId) || selected || (restore && tasks[0]);
+    if (tasks.some(t => ["running", "pending"].includes(t.status))) schedule();
+    if (updated && (restore || updated.status !== selected?.status || !selected)) await display(updated);
+    sync();
+  }
+  async function display(task) {
+    selected = task;
+    if (task.status === "succeeded") {
+      message("");
+      await listen(task);
+    } else {
+      stop();
+      el("Title").textContent = label(task);
+      const active = task.status === "pending" || task.status === "running";
+      el("Caption").textContent = status(task) + (active ? " · 可离开页面，稍后在「我的作品」查看。" : " · 查看详情了解原因");
+      if (active) schedule();
+    }
+    sync();
+  }
+  async function run(op, fallback = "读取失败，请刷新后重试。") {
+    if (!visible || busy) return;
+    const ticket = epoch;
+    busy = true;
+    sync();
+    try { await op(); }
+    catch (e) {
+      if (ticket !== epoch) return;
+      if (e?.message === "REQUEST_CANCELLED") message("");
+      else message(e?.message === "CAPABILITY_DENIED" ? "当前工作区未开启个人配音，请检查应用版本与授权。" : fallback, true);
+      if (el("Caption").textContent === "正在读取音频…") el("Caption").textContent = "音频暂不可用，请刷新后重试。";
+    } finally {
+      if (ticket === epoch) { busy = false; sync(); notifyResize(); }
+    }
+  }
+  function add(kind) {
+    const voice = kind === "voice";
+    if (!voice && emotionId) {
+      emotionId = undefined;
+      sync();
+      return;
+    }
+    const name = el("Label").value.trim();
+    if (voice && !name) {
+      el("Label").focus();
+      return message("请先填写声线名称。", true);
+    }
+    const ticket = epoch;
+    run(async () => {
+      message("请选择已获授权的单声道 WAV。");
+      const result = await call("import", { kind, engine: model().engine, ...(voice ? { label: name } : {}) });
+      if (ticket !== epoch) return;
+      if (voice) {
+        await refreshCatalog(result.voiceId);
+        if (el("Voice").value !== result.voiceId) throw new Error("VOICE_NOT_FOUND");
+        el("Label").value = "";
+      } else emotionId = result.emotionId;
+      message(voice ? "声线已就绪，可以试听。" : "情绪参考已添加。");
+    }, "导入未确认，请刷新声线并检查文件：单声道 PCM WAV，3–15 秒，不超过 2 MB。");
+  }
+  el("Generate").onclick = () => {
+    const ticket = epoch;
+    run(async () => {
+      pending = true;
+      message("正在提交配音…");
+      sync();
+      const receipt = await call("submit", {
+        voiceId: el("Voice").value, engine: model().engine, text: el("Text").value, language: el("Lang").value,
+        ...(emotionId ? { emotionId, alpha: Number(el("Alpha").value) } : { emotionText: el("Note").value })
+      });
+      if (ticket !== epoch) return;
+      pending = false;
+      message("任务已接收，可以离开页面。");
+      void refreshAll();
+      await display(receipt);
+      await history(false);
+    }, "未能确认提交，请点「刷新」核对任务，不要重复提交。");
+  };
+  el("Text").oninput = el("Note").oninput = el("Lang").onchange = sync;
+  el("Engine").onchange = () => { emotionId = undefined; fillVoice(); };
+  el("Add").onclick = () => { el("Importer").hidden = !el("Importer").hidden; if (!el("Importer").hidden) el("Label").focus(); };
+  el("Upload").onclick = () => add("voice");
+  el("Emotion").onclick = () => add("emotion");
+  el("Listen").onclick = () => run(() => listen(null));
+  el("Detail").onclick = () => { if (selected) applyRoute("/tasks/" + selected.taskId, true); };
+  el("History").onclick = () => applyRoute("/tasks", true);
+  el("Help").onclick = () => {
+    el("Guide").hidden = !el("Guide").hidden;
+    el("Help").setAttribute("aria-expanded", String(!el("Guide").hidden));
+  };
+  el("Versions").querySelectorAll("button").forEach(b => {
+    b.onclick = () => run(() => listen(selected, b.dataset.version));
+  });
+  function reload() {
+    run(async () => {
+      message("");
+      await refreshCatalog(el("Voice").value);
+      await history(true);
+    }, "暂时无法读取声线或配音，请检查模型与 MCP 后刷新。");
+  }
+  el("Refresh").onclick = reload;
+  return {
+    show() {
+      if (visible) return;
+      visible = true;
+      reload();
+    },
+    hide() {
+      if (!visible) return;
+      epoch++;
+      visible = busy = false;
+      clearTimeout(timer);
+      stop();
+    }
+  };
+}

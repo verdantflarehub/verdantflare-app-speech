@@ -92,6 +92,7 @@ function canonicalPath(raw) {
     parts.splice(0, 2);
   }
   if (!parts.length) return "/tasks";
+  if (parts[0] === "studio" && state.embedded) return "/studio";
   if (parts[0] === "tasks") {
     return parts[1] ? `/tasks/${parts[1]}` : "/tasks";
   }
@@ -950,6 +951,8 @@ async function refreshAll() {
     const ov = await apiRequest("GET", "/api/overview");
     state.overview = ov;
     state.tasks = ov.recent_tasks || [];
+    $("#speechCount").textContent = String(ov.kpis?.total_tasks ?? state.tasks.length);
+    $("#speechCount").hidden = false;
     state.loadingInitial = false;
     clearBackoff();
     updateFilterOptions();
@@ -1031,9 +1034,11 @@ function applyRoute(rawPath, pushToHost = false) {
   const parts = path.split("/").filter(Boolean);
   const section = parts[0] || "tasks";
   const subId = parts[1];
+  $(".breadcrumb").hidden = section !== "tasks" || !subId;
+  if (section !== "studio") speechCreator?.hide();
 
   if (section === "tasks" && subId) {
-    ["tasks", "models", "mcp"].forEach((id) => {
+    ["tasks", "studio", "models", "mcp"].forEach((id) => {
       $("#" + id).hidden = true;
     });
     $("#appHeader").hidden = true;
@@ -1052,10 +1057,10 @@ function applyRoute(rawPath, pushToHost = false) {
   $("#taskDetailSection").hidden = true;
   $("#appHeader").hidden = false;
   $("#appTabs").hidden = false;
-  const activeTab = ["tasks", "models", "mcp"].includes(section) ? section : "tasks";
-  const tabLabels = { tasks: "任务", models: "模型", mcp: "MCP" };
+  const activeTab = ["tasks", "studio", "models", "mcp"].includes(section) ? section : "tasks";
+  const tabLabels = { tasks: "我的作品", studio: "创建与编辑", models: "模型", mcp: "MCP" };
   $("#crumbCurrent").textContent = tabLabels[activeTab];
-  ["tasks", "models", "mcp"].forEach((id) => {
+  ["tasks", "studio", "models", "mcp"].forEach((id) => {
     $("#" + id).hidden = id !== activeTab;
     const el = document.querySelector(`[data-app-tab="${id}"]`);
     if (el) {
@@ -1064,6 +1069,7 @@ function applyRoute(rawPath, pushToHost = false) {
       else el.removeAttribute("aria-current");
     }
   });
+  if (activeTab === "studio") speechCreator?.show();
   if (activeTab === "tasks") {
     if (state.host) state.host.restoreScroll(state.savedScrollY);
     else window.scrollTo({ top: state.savedScrollY, behavior: "instant" });
@@ -1290,6 +1296,9 @@ function mount() {
     document.documentElement.dataset.embedded = "true";
     document.body.dataset.theme = state.sdk.theme.get();
     const initialRoute = state.sdk.navigation.get();
+    $('[data-app-tab="studio"]').hidden = false;
+    $("#newSpeech").hidden = false;
+    speechCreator = createSpeechStudio($("#studio"), state.sdk);
     state.routeRevision = initialRoute.revision;
     applyRoute(initialRoute.path, false);
 
@@ -1307,11 +1316,14 @@ function mount() {
     const stopLife = state.sdk.lifecycle.subscribe((ev) => {
       if (ev === "hidden") {
         state.hidden = true;
+        speechCreator?.hide();
       } else if (ev === "active") {
         state.hidden = false;
+        if (state.routePath === "/studio") speechCreator?.show();
         void refreshAll();
       } else if (ev === "dispose") {
         state.disposed = true;
+        speechCreator?.hide();
         clearInterval(state.pollTimer);
         ro.disconnect();
         stopTheme();
@@ -1339,4 +1351,5 @@ function mount() {
   }, 5000);
 }
 
+let speechCreator;
 mount();

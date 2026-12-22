@@ -348,11 +348,16 @@
         },
         "task_id": {
           "$ref": "#/$defs/id"
+        },
+        "idempotency_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
         }
       },
-      "required": [
-        "project_id",
-        "task_id"
+      "required": ["project_id"],
+      "oneOf": [
+        {"required": ["task_id"]},
+        {"required": ["idempotency_key"]}
       ],
       "additionalProperties": false
     },

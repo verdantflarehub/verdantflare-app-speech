@@ -73,6 +73,10 @@ class MemoryStore:
         self.prior = self.row
         self.rows[self.row["task_id"]] = self.row
         return self.row
+    def by_key(self, p, pid, key):
+        if self.prior and self.prior["request"]["idempotency_key"] == key:
+            return self.get(p, pid, self.prior["task_id"])
+
     def get(self, p, pid, tid):
         r = self.rows.get(tid)
         if not r or p["organization_id"] != r["principal"]["organization_id"] or p["subject_id"] != r["principal"]["subject_id"] or pid != r["project_id"]:
@@ -319,6 +323,16 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(created["status"], "pending")
         self.assertEqual(self.store.row["state"]["voice_source"]["kind"], "world")
         self.peers.asset_content.assert_awaited_once()
+
+    async def test_lookup_by_original_key_is_read_only(self):
+        self.svc.gpu = SimpleNamespace(enabled=True)
+        created = await self.svc.call("speech.create", self.req, self.p)
+        args = {k: self.req[k] for k in ("project_id", "idempotency_key")}
+        found = await self.svc.call("speech.status", args, self.p)
+        self.assertEqual(found["task_id"], created["task_id"])
+        with self.assertRaises(Failure):
+            await self.svc.call("speech.status", dict(args, task_id=created["task_id"]), self.p)
+        self.assertEqual(self.store.saves, 0)
 
     async def test_read_checks_live_permission_and_owner(self):
         args = {"project_id": self.req["project_id"], "task_id": self.row["task_id"]}

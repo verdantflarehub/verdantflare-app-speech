@@ -18,6 +18,9 @@ def _load_files():
     for name in ("index.html", "dashboard.css", "dashboard.mjs"):
         path = ASSET_DIR / name
         text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+        if name in ("dashboard.css", "dashboard.mjs"):
+            extra = ASSET_DIR / name.replace("dashboard.", "creation.")
+            text = extra.read_text(encoding="utf-8").replace("\r\n", "\n") + "\n" + text
         files[name] = text.encode("utf-8")
     return files
 
@@ -42,7 +45,7 @@ def build_bundle(version=None):
             "sdkMajor": 1,
             "minimumSdkVersion": "1.2.0",
             "requiredCapabilities": ["app.request", "context.read"],
-            "optionalCapabilities": ["navigation.openApp"],
+            "optionalCapabilities": ["navigation.openApp", "speech.creation"],
             "appApiPolicyRef": "speech-mcp-dashboard-v1",
             "keepAlive": False,
         },
