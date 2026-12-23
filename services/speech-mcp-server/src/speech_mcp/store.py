@@ -55,8 +55,8 @@ class Store:
     def get_by_id(self, p, task_id):
         with self.connect() as c:
             row = c.execute(
-                "SELECT * FROM speech_tasks WHERE task_id=%s AND organization_id=%s AND subject_id=%s",
-                (task_id, p["organization_id"], p["subject_id"]),
+                "SELECT * FROM speech_tasks WHERE task_id=%s AND organization_id=%s",
+                (task_id, p["organization_id"]),
             ).fetchone()
         if not row:
             raise TaskNotFound("task_not_found", 404)
@@ -81,6 +81,15 @@ class Store:
                 if isinstance(cref, dict) and version_id in (cref.get("version_id"), cref.get("artifact_id")):
                     return r
         return None
+
+    def dashboard_rows(self, p, project_id=None):
+        # Dashboard reads only. MCP recovery and all mutations retain their actor scope.
+        with self.connect() as c:
+            return c.execute(
+                """SELECT * FROM speech_tasks WHERE organization_id=%s
+                   AND (%s::text IS NULL OR project_id=%s) ORDER BY created_at DESC LIMIT 500""",
+                (p["organization_id"], project_id, project_id),
+            ).fetchall()
 
     def list_for_principal(self, p, project_id=None):
         with self.connect() as c:

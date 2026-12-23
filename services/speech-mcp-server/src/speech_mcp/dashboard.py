@@ -165,15 +165,38 @@ class DashboardAPI:
         self._rt_until = time.monotonic() + self._rt_ttl_seconds
         return fresh
 
+    @staticmethod
+    def _own(p, row):
+        return row["principal"]["subject_id"] == p["subject_id"]
+
+    async def _works(self, p, include_nsfw, project_id=None):
+        rows = await asyncio.to_thread(self.store.dashboard_rows, p, project_id)
+        access = {}
+        result = []
+        for row in rows:
+            if not include_nsfw and self.service.is_row_nsfw(row):
+                continue
+            project = row["project_id"]
+            if project not in access:
+                try:
+                    await self.peers.open(p, project, write=False)
+                    access[project] = True
+                except Failure as exc:
+                    if exc.status not in (403, 404):
+                        raise
+                    access[project] = False
+            if access[project]:
+                result.append(row)
+        return result
+
     async def overview(self, p, *, include_nsfw=False):
-        rows = await asyncio.to_thread(self.store.list_for_principal, p)
-        rows = [r for r in rows if include_nsfw or not self.service.is_row_nsfw(r)]
+        rows = await self._works(p, include_nsfw)
         positions = _build_take_positions(rows)
         summaries = [
             summarize_row(
                 r,
                 *positions.get(r["task_id"], (1, 1)),
-                ui_fields=self.service.row_ui_fields(r, can_write=True),
+                ui_fields=self.service.row_ui_fields(r, can_write=self._own(p, r)),
             )
             for r in rows
         ]
@@ -211,14 +234,13 @@ class DashboardAPI:
         if "page_size" in raw_q and isinstance(raw_q["page_size"], str) and raw_q["page_size"].isdigit():
             raw_q["page_size"] = int(raw_q["page_size"])
         q_obj = validate("dashboard_task_query", raw_q)
-        rows = await asyncio.to_thread(self.store.list_for_principal, p, q_obj.get("project_id"))
-        rows = [r for r in rows if include_nsfw or not self.service.is_row_nsfw(r)]
+        rows = await self._works(p, include_nsfw, q_obj.get("project_id"))
         positions = _build_take_positions(rows)
         summaries = [
             summarize_row(
                 r,
                 *positions.get(r["task_id"], (1, 1)),
-                ui_fields=self.service.row_ui_fields(r, can_write=True),
+                ui_fields=self.service.row_ui_fields(r, can_write=self._own(p, r)),
             )
             for r in rows
         ]
@@ -269,8 +291,7 @@ class DashboardAPI:
         return validate("task_list_result", result)
 
     async def task_stats(self, p, *, project_id=None, include_nsfw=False):
-        rows = await asyncio.to_thread(self.store.list_for_principal, p, project_id)
-        rows = [r for r in rows if include_nsfw or not self.service.is_row_nsfw(r)]
+        rows = await self._works(p, include_nsfw, project_id)
         succeeded = [r for r in rows if r.get("status") == "succeeded"]
         durations = [_elapsed_seconds(r) for r in succeeded]
         avg_dur = round(sum(durations) / len(durations), 2) if durations else 0.0
@@ -319,11 +340,12 @@ class DashboardAPI:
         if not include_nsfw and self.service.is_row_nsfw(row):
             raise TaskNotFound("task_not_found", 404)
         opened = await self.peers.open(p, row["project_id"], write=False)
-        can_write = bool(opened.get("can_write", True))
+        can_write = self._own(p, row) and bool(opened.get("can_write", False))
         req = row.get("request") or {}
         state = row.get("state") or {}
         utterance_id = req.get("utterance_id") or "U01"
-        siblings = await asyncio.to_thread(self.store.utterance_takes, p, row["project_id"], utterance_id)
+        siblings = (await asyncio.to_thread(self.store.utterance_takes, p, row["project_id"], utterance_id)
+                    if self._own(p, row) else [row])
         siblings = [s for s in siblings if include_nsfw or not self.service.is_row_nsfw(s)]
         if not siblings:
             siblings = [row]

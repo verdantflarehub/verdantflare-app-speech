@@ -1,32 +1,4 @@
 // Bound to one Dashboard instance. The host resolves the project and every byte transfer.
-function setupSharing(footer) {
-  const box = footer.ownerDocument.createElement('div')
-  box.className = 'vf-share'
-  box.innerHTML = '<label><input type="checkbox" autocomplete="off">向组织公开本次成品</label><div role="status"></div>'
-  const check = box.querySelector('input')
-  const note = box.querySelector('[role=status]')
-  check.checked = false
-  check.onchange = () => {
-    note.textContent = check.checked ? '当前组织成员可查看本次全部成品，不含提示词和参考素材。' : ''
-  }
-  footer.querySelector('button').before(box)
-  function reset() {
-    check.checked = false
-    note.textContent = ''
-  }
-  return {
-    reset,
-    take() {
-      const publish = check.checked
-      reset()
-      return publish ? { share: true } : {}
-    },
-    received(row) {
-      if (row?.privateOnly) note.textContent = '尚未公开，仅本人可见。在“我的作品 → 组织公开”重试，不会重新生成。'
-    }
-  }
-}
-
 function setupWriting(input, counter) {
   const hint = input.ownerDocument.createElement('small')
   hint.className = 'vf-writing-hint'
@@ -167,7 +139,6 @@ function createSpeechStudio(root, sdk) {
     return close
   }
   const desk = el("Text").closest("#studio")
-  const sharing = setupSharing(desk.querySelector('footer'))
   const controls = desk.querySelector('.writing-stack')
   setupSplit(desk, controls.parentElement)
   const trigger = controls.querySelector('.vf-choice')
@@ -318,10 +289,19 @@ function createSpeechStudio(root, sdk) {
     clock();
   }
 
-async function listen(task, version = "original") {
+  function selectTask(task) {
+    selected = task;
+    for (const row of el("Recent").querySelectorAll("button[data-take]")) {
+      const active = row.dataset.taskId === task?.taskId;
+      row.classList.toggle("active", active);
+      row.setAttribute("aria-pressed", String(active));
+    }
+    el("Detail").disabled = !task;
+  }
+  async function listen(task, version = "original") {
+    selectTask(task);
     stop();
     const ticket = playback;
-    selected = task;
     el("Title").textContent = task ? label(task) : el("Voice").selectedOptions[0].textContent;
     el("Caption").textContent = "正在读取音频…";
     const { url } = task ? await call("result", { taskId: task.taskId, version }) :
@@ -366,26 +346,29 @@ function schedule() {
     const { tasks } = await call("history");
     if (ticket !== epoch) return;
     el("Recent").innerHTML = tasks.length ? tasks.map((t, index) =>
-      `<button data-take="${index}" class="${selected?.taskId === t.taskId ? "active" : ""}"><span>${esc(label(t))}</span><small>${esc(status(t))} · ${esc(new Date(t.createdAt).toLocaleTimeString())}</small></button>`
-    ).join("") : "<p>个人创作空间还没有配音。</p>";
+      `<button data-take="${index}"><span>${esc(label(t))}</span><small>${esc(status(t))} · ${esc(new Date(t.createdAt).toLocaleTimeString())}</small></button>`
+    ).join("") : "<p>还没有配音作品。</p>";
     el("Recent").querySelectorAll("button").forEach(b => {
-      b.onclick = () => run(() => display(tasks[Number(b.dataset.take)]));
+      const task = tasks[Number(b.dataset.take)];
+      b.dataset.taskId = task.taskId;
+      b.onclick = () => run(() => display(task));
     });
     const updated = tasks.find(t => t.taskId === selected?.taskId) || selected || (restore && tasks[0]);
     if (tasks.some(t => ["running", "pending"].includes(t.status))) schedule();
     if (updated && (restore || updated.status !== selected?.status || !selected)) await display(updated);
+    else selectTask(selected);
     sync();
   }
   async function display(task) {
-    selected = task;
     if (task.status === "succeeded") {
       message("");
       await listen(task);
     } else {
+      selectTask(task);
       stop();
       el("Title").textContent = label(task);
       const active = task.status === "pending" || task.status === "running";
-      el("Caption").textContent = status(task) + (active ? " · 可离开页面，稍后在「我的作品」查看。" : " · 查看详情了解原因");
+      el("Caption").textContent = status(task) + (active ? " · 可离开页面，稍后在「作品」查看。" : " · 查看详情了解原因");
       if (active) schedule();
     }
     sync();
@@ -398,8 +381,10 @@ function schedule() {
     try { await op(); }
     catch (e) {
       if (ticket !== epoch) return;
-      if (e?.message === "REQUEST_CANCELLED") message("");
-      else message(e?.message === "CAPABILITY_DENIED" ? "当前工作区未开启个人配音，请检查应用版本与授权。" : fallback, true);
+      const code = e?.code || e?.message;
+      if (code === "REQUEST_CANCELLED") message("");
+      else if (code === "SESSION_EXPIRED" || code === "SESSION_REVOKED") message("应用会话已失效，请重新打开应用。", true);
+      else message(code === "CAPABILITY_DENIED" ? "当前应用未获创作授权，请联系管理员检查应用配置。" : fallback, true);
       if (el("Caption").textContent === "正在读取音频…") el("Caption").textContent = "音频暂不可用，请刷新后重试。";
     } finally {
       if (ticket === epoch) { busy = false; sync(); notifyResize(); }
@@ -504,12 +489,10 @@ function schedule() {
       message("正在提交配音…");
       sync();
       const receipt = await call("submit", {
-        ...sharing.take(),
         voiceId: el("Voice").value, engine: model().engine, text: el("Text").value, language: el("Lang").value,
         ...(emotionId ? { emotionId, alpha: Number(el("Alpha").value) } : { emotionText: el("Note").value })
       });
       if (ticket !== epoch) return;
-      sharing.received(receipt)
       pending = false;
       message("任务已接收，可以离开页面。");
       void refreshAll();

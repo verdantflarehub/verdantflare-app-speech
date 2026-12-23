@@ -84,9 +84,12 @@ class MemoryStore:
         return r
     def get_by_id(self, p, tid):
         r = self.rows.get(tid)
-        if not r or p["organization_id"] != r["principal"]["organization_id"] or p["subject_id"] != r["principal"]["subject_id"]:
+        if not r or p["organization_id"] != r["principal"]["organization_id"]:
             raise Failure("task_not_found", 404)
         return r
+    def dashboard_rows(self, p, project_id=None):
+        return [r for r in self.rows.values() if r["principal"]["organization_id"] == p["organization_id"]
+                and (not project_id or r["project_id"] == project_id)]
     def list_for_principal(self, p, project_id=None):
         out = [
             copy.deepcopy(r)
@@ -536,9 +539,11 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(conflict.status_code, 409)
 
-            # Cross-user access denied
+            # Organization works are readable, but another organization cannot see them.
             other_headers = headers | {"X-User-Id": new_id()}
-            denied = await c.get(f"/api/tasks/{self.row['task_id']}", headers=other_headers)
+            shared = await c.get(f"/api/tasks/{self.row['task_id']}", headers=other_headers)
+            self.assertEqual(shared.status_code, 200)
+            denied = await c.get(f"/api/tasks/{self.row['task_id']}", headers=other_headers | {"X-Organization-Id": new_id()})
             self.assertEqual(denied.status_code, 404)
 
     async def test_internal_client_rejects_redirects_and_checks_digest(self):

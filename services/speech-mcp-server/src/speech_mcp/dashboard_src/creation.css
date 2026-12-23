@@ -226,8 +226,3 @@
 .sc-import audio {margin-top:12px;width:100%}
 .sc-import .sc-line {justify-content:flex-end}
 dialog .vf-drop.is-over {outline:2px solid var(--vf-mint,#70ceaf);background:#70ceaf12}
-
-#studio .vf-form footer .vf-share {grid-column:1/-1;min-width:0;text-align:left;font-size:12px;line-height:1.5}
-.vf-form footer .vf-share label {display:inline-flex;gap:7px;align-items:center;cursor:pointer;color:inherit;font:inherit}
-#studio .vf-form footer .vf-share input[type=checkbox] {appearance:auto;accent-color:var(--vf-mint);margin:0;width:14px;height:14px;min-height:0;padding:0}
-.vf-form footer .vf-share [role=status] {color:var(--muted);text-align:left}

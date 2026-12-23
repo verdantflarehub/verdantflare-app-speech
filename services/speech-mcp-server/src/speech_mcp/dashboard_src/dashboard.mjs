@@ -289,13 +289,6 @@ function renderTasks() {
     return `<button type="button" class="${active ? "active" : ""}" data-status="${key}" aria-pressed="${active}">${label} <span class="num">${cnt}</span></button>`;
   }).join("");
 
-  if (state.sdk) {
-    const shared = document.createElement('button')
-    shared.type = 'button'
-    shared.textContent = '组织公开'
-    shared.onclick = () => state.sdk.capabilities.call('speech.creation', {action:'gallery'})
-    $("#statuses").append(shared)
-  }
   $("#gallery").innerHTML = rows
     .map((t, idx) => {
       const st = statusDisplay(t);
@@ -1072,7 +1065,7 @@ function applyRoute(rawPath, pushToHost = false) {
   $("#appHeader").hidden = false;
   $("#appTabs").hidden = false;
   const activeTab = ["tasks", "studio", "models", "mcp"].includes(section) ? section : "tasks";
-  const tabLabels = { tasks: "我的作品", studio: "创建与编辑", models: "模型", mcp: "MCP" };
+  const tabLabels = { tasks: "作品", studio: "创建与编辑", models: "模型", mcp: "MCP" };
   $("#crumbCurrent").textContent = tabLabels[activeTab];
   ["tasks", "studio", "models", "mcp"].forEach((id) => {
     $("#" + id).hidden = id !== activeTab;
