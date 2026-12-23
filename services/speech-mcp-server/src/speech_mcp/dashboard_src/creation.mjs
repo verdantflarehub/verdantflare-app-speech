@@ -65,7 +65,11 @@ function createSpeechStudio(root, sdk) {
       return value
     }
     const restore = () => size(preferred)
-    const observer = new ResizeObserver(restore)
+    const observer = new ResizeObserver(() => {
+      // Wujie shares the host viewport; the navigation rail is outside this grid.
+      desk.classList.toggle('vf-stacked', desk.offsetWidth < 841)
+      if (desk.clientWidth) restore()
+    })
     observer.observe(desk)
     grip.onfocus = restore
     grip.onpointerdown=e=>{
@@ -300,7 +304,8 @@ async function listen(task, version = "original") {
     if (ticket !== playback || !visible) return;
     player.src = url;
     const name = version === "original" ? "原始音频" : "剪辑版";
-    el("Caption").textContent = task ? name + " · " + new Date(task.createdAt).toLocaleString() : "声线参考 · 试听";
+    const engine = task && (task.engine || state.tasks.find(t => t.task_id === task.taskId)?.engine)
+    el("Caption").textContent = task ? [modelNames[engine] || engine,name].filter(Boolean).join(" · ") + " · " + new Date(task.createdAt).toLocaleString() : "声线参考 · 试听";
     if (task) {
       el("Download").href = url;
       el("Download").download = "speech-" + task.taskId.slice(-8) + "-" + version + ".wav";

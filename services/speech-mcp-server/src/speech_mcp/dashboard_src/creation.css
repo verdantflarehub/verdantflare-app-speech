@@ -223,3 +223,11 @@
 #studio .sc-player {border:0;border-block:1px solid var(--line);border-radius:0;background:none;padding:14px 0}
 #studio .sc-player #scWave {flex:1;min-height:120px}
 #studio #scRecent>button {padding:13px 11px}
+
+#studio.vf-stacked {grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto;overflow-y:auto;align-content:start;scrollbar-width:thin}
+#studio.vf-stacked .vf-split {display:none}
+#studio.vf-stacked :is(.vf-form,.writing-stack,.cr-right,.song-output,.sc-output) {overflow:visible;min-height:auto}
+#studio.vf-stacked .vf-form textarea.write-main {flex:0 0 124px}
+#studio.vf-stacked :is(.cr-right,.song-output,.sc-output) {padding:16px 6px}
+#studio.vf-desk .vf-form footer button:disabled {opacity:.65}
+#studio.vf-desk * {box-sizing:border-box}
