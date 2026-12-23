@@ -110,25 +110,15 @@
 .writing-stack {display:flex;flex-direction:column;min-height:0;overflow-y:auto;scrollbar-width:thin}
 .writing-stack > * {flex:none;min-width:0}
 .writing-stack textarea.write-main {
-  flex:1 0 96px;min-height:var(--write-min,96px);resize:none;width:100%;margin:0;
+  box-sizing:border-box;flex:0 0 160px;height:160px;min-height:160px;max-height:160px;overflow:auto;resize:none;width:100%;margin:0;
   line-height:1.65;padding:10px 12px;box-shadow:inset 0 2px 8px #0001;
 }
-.writing-stack button.write-grip {
-  position:relative;display:flex;align-items:center;justify-content:flex-end;
-  align-self:stretch;cursor:ns-resize;touch-action:none;color:inherit;
-  background:transparent;box-shadow:none;border:none;padding:0;height:15px;min-height:15px;
-  font-size:10px;line-height:1;opacity:.72;margin:0;
-}
-.writing-stack .write-grip::before {
-  content:"";position:absolute;left:calc(50% - 14px);width:28px;
-  border-block:1px solid currentColor;height:4px;opacity:.65;
-}
-.writing-stack .write-grip:is(:focus-visible,:hover) {opacity:1;color:var(--green,#29bd95)}
-@media(max-width:840px){.writing-stack textarea.write-main{flex:0 0 124px}}
+.writing-stack .vf-writing-hint {font-size:12px;margin-top:5px;color:var(--muted);line-height:1.5}
+.writing-stack .vf-writing-hint:empty {display:none}
+.writing-stack .vf-writing-hint.is-error {color:var(--danger,#e18c6e)}
 #studio .sc-controls{gap:9px}
-#studio #scText{min-height:var(--write-min,96px);resize:none;padding:10px;background:var(--subtle);border:1px solid var(--line);border-radius:8px}
+#studio #scText{min-height:160px;resize:none;padding:10px;background:var(--subtle);border:1px solid var(--line);border-radius:8px}
 #studio #scText:focus{border-color:var(--accent)}
-#studio button.write-grip{margin-block:-8px;min-height:15px;background:none;border:0;box-shadow:none}
 #studio .sc-field select{min-width:0;width:0}
 #studio #scNote{resize:none}
 #studio .sc-controls footer{z-index:1}
@@ -184,10 +174,8 @@
 .vf-menu code {margin-left:auto}
 .vf-menu button[aria-pressed=true]::after {content:"✓";color:var(--vf-mint)}
 #studio .vf-form textarea.write-main {padding:11px 13px 30px;font-size:14px;line-height:1.6;border-radius:7px;border:1px solid var(--vf-edge);background:var(--vf-fill)}
-#studio .vf-form .vf-count {display:flex;align-items:center;align-self:flex-end;gap:4px;position:relative;margin:-29px 27px 0 0;height:29px;color:var(--muted);font-size:12px}
-#studio .vf-form .vf-count button,#studio .vf-form button.write-grip {border:0;background:transparent;box-shadow:none;min-height:24px;height:24px;padding:0 4px;font-size:16px;color:inherit}
-#studio .vf-form button.write-grip {align-self:flex-end;width:24px;margin:-25px 1px 1px 0;font-size:0}
-#studio .vf-form button.write-grip::before {left:6px;width:16px;transform:rotate(-45deg)}
+#studio .vf-form .vf-count {display:flex;align-items:center;align-self:flex-end;gap:4px;position:relative;margin:-29px 8px 0 0;height:29px;color:var(--muted);font-size:12px}
+#studio .vf-form .vf-count button {border:0;background:transparent;box-shadow:none;min-height:24px;height:24px;padding:0 4px;font-size:16px;color:inherit}
 #studio .vf-form footer {display:grid;grid-template-columns:auto 1fr;align-items:center;gap:12px;position:relative;margin:0;padding:11px 18px 12px 4px;border-top:1px solid var(--vf-edge);background:transparent}
 #studio .vf-form footer small:first-child {display:flex;gap:9px;align-items:center;font-size:12px;color:inherit}
 .vf-form footer small:first-child::before {content:"";width:13px;height:9px;border-radius:2px;border:1px solid;box-shadow:-2px -4px 0 -2px currentColor}
@@ -227,7 +215,19 @@
 #studio.vf-stacked {grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto;overflow-y:auto;align-content:start;scrollbar-width:thin}
 #studio.vf-stacked .vf-split {display:none}
 #studio.vf-stacked :is(.vf-form,.writing-stack,.cr-right,.song-output,.sc-output) {overflow:visible;min-height:auto}
-#studio.vf-stacked .vf-form textarea.write-main {flex:0 0 124px}
 #studio.vf-stacked :is(.cr-right,.song-output,.sc-output) {padding:16px 6px}
 #studio.vf-desk .vf-form footer button:disabled {opacity:.65}
 #studio.vf-desk * {box-sizing:border-box}
+
+#studio dialog.sc-import {position:fixed;inset:0;margin:auto;width:520px;max-width:calc(100vw - 24px);max-height:calc(100dvh - 24px);overflow:auto;border-radius:14px;padding:18px;background:var(--panel);color:var(--ink);border:1px solid var(--line)}
+.sc-import::backdrop {background:#07131199;backdrop-filter:blur(6px)}
+.sc-import .vf-drop {margin:16px 0;padding:26px 12px;text-align:center;border:1px dashed var(--line);border-radius:10px}
+.sc-import .vf-drop small {display:block;margin-top:12px}
+.sc-import audio {margin-top:12px;width:100%}
+.sc-import .sc-line {justify-content:flex-end}
+dialog .vf-drop.is-over {outline:2px solid var(--vf-mint,#70ceaf);background:#70ceaf12}
+
+#studio .vf-form footer .vf-share {grid-column:1/-1;min-width:0;text-align:left;font-size:12px;line-height:1.5}
+.vf-form footer .vf-share label {display:inline-flex;gap:7px;align-items:center;cursor:pointer;color:inherit;font:inherit}
+#studio .vf-form footer .vf-share input[type=checkbox] {appearance:auto;accent-color:var(--vf-mint);margin:0;width:14px;height:14px;min-height:0;padding:0}
+.vf-form footer .vf-share [role=status] {color:var(--muted);text-align:left}

@@ -289,6 +289,13 @@ function renderTasks() {
     return `<button type="button" class="${active ? "active" : ""}" data-status="${key}" aria-pressed="${active}">${label} <span class="num">${cnt}</span></button>`;
   }).join("");
 
+  if (state.sdk) {
+    const shared = document.createElement('button')
+    shared.type = 'button'
+    shared.textContent = '组织公开'
+    shared.onclick = () => state.sdk.capabilities.call('speech.creation', {action:'gallery'})
+    $("#statuses").append(shared)
+  }
   $("#gallery").innerHTML = rows
     .map((t, idx) => {
       const st = statusDisplay(t);

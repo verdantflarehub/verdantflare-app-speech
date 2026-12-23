@@ -1,45 +1,70 @@
 // Bound to one Dashboard instance. The host resolves the project and every byte transfer.
-// CSS allocates spare height. The handle adds a minimum only; it never pins
-// the rest of the form or prevents a larger viewport from filling the panel.
-function fitWritingArea(input) {
-  const grip = input.ownerDocument.createElement('button')
-  grip.type = 'button'
-  grip.className = 'write-grip'
-  grip.title = '拖动或用上下键调整高度，双击或按 Home 恢复自适应'
-  grip.setAttribute('aria-label', grip.title)
-  input.classList.add('write-main')
-  input.after(grip)
-  let drag
-  const resize = height => {
-    const value = Math.min(3000, Math.round(height))
-    if (value <= 96) input.style.removeProperty('--write-min')
-    else input.style.setProperty('--write-min', value + 'px')
-    grip.textContent = value > 96 ? '恢复自适应' : ''
+function setupSharing(footer) {
+  const box = footer.ownerDocument.createElement('div')
+  box.className = 'vf-share'
+  box.innerHTML = '<label><input type="checkbox" autocomplete="off">向组织公开本次成品</label><div role="status"></div>'
+  const check = box.querySelector('input')
+  const note = box.querySelector('[role=status]')
+  check.checked = false
+  check.onchange = () => {
+    note.textContent = check.checked ? '当前组织成员可查看本次全部成品，不含提示词和参考素材。' : ''
   }
-  grip.onpointerdown = event => {
-    if (event.button !== 0) return
-    drag = { start: event.clientY, height: input.offsetHeight }
-    grip.setPointerCapture(event.pointerId)
+  footer.querySelector('button').before(box)
+  function reset() {
+    check.checked = false
+    note.textContent = ''
   }
-  grip.onpointermove = event => {
-    if (drag && Math.abs(event.clientY - drag.start) > 3) {
-      drag.moved = true
-      resize(drag.height + event.clientY - drag.start)
-    }
-  }
-  grip.onlostpointercapture = () => { drag = null }
-  grip.onpointerup = () => { if (drag && !drag.moved) resize(0) }
-  grip.ondblclick = () => resize(0)
-  grip.onkeydown = e => {
-    if (['ArrowDown','ArrowUp','Home','Enter',' '].includes(e.key)) {
-      e.preventDefault()
-      resize(e.key === 'ArrowDown' ? input.offsetHeight + 48 : e.key === 'ArrowUp' ? input.offsetHeight - 48 : 0)
+  return {
+    reset,
+    take() {
+      const publish = check.checked
+      reset()
+      return publish ? { share: true } : {}
+    },
+    received(row) {
+      if (row?.privateOnly) note.textContent = '尚未公开，仅本人可见。在“我的作品 → 组织公开”重试，不会重新生成。'
     }
   }
 }
+
+function setupWriting(input, counter) {
+  const hint = input.ownerDocument.createElement('small')
+  hint.className = 'vf-writing-hint'
+  hint.setAttribute('role', 'status')
+  counter.parentElement.after(hint)
+  input.classList.add('write-main')
+  let saved = input.value, composing = false, rejected = false
+  const count = () => Array.from(input.value).length
+  const update = (limit = 5000) => {
+    const size = count()
+    const cap = Math.min(limit, 5000)
+    if (!composing && size <= 5000 && saved !== input.value) {
+      saved = input.value
+      rejected = false
+    }
+    counter.textContent = size + '/5000'
+    hint.textContent = rejected ? '本次输入超过 5000 字，已保留原文。' :
+      size > cap ? '当前上限 ' + cap + ' 字，已超出 ' + (size - cap) + ' 字。' :
+      cap < 5000 ? '当前模型最多提交 ' + cap + ' 字' : ''
+    hint.classList.toggle('is-error', rejected || size > cap)
+    return composing || size > cap
+  }
+  input.addEventListener('compositionstart', () => { composing = true })
+  input.addEventListener('compositionend', () => {
+    composing = false
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  input.addEventListener('input', () => {
+    if (composing) return
+    rejected = count() > 5000
+    if (rejected) input.value = saved
+  }, true)
+  update()
+  return update
+}
 function createSpeechStudio(root, sdk) {
   const el = name => root.querySelector("#sc" + name);
-  fitWritingArea(el("Text"));
+  const checkWriting = setupWriting(el("Text"), el("Size"));
   // Keep drag state inside the mounted application; no document listeners.
   function setupSplit(desk, form) {
     desk.classList.add('vf-desk')
@@ -142,6 +167,7 @@ function createSpeechStudio(root, sdk) {
     return close
   }
   const desk = el("Text").closest("#studio")
+  const sharing = setupSharing(desk.querySelector('footer'))
   const controls = desk.querySelector('.writing-stack')
   setupSplit(desk, controls.parentElement)
   const trigger = controls.querySelector('.vf-choice')
@@ -197,13 +223,12 @@ function createSpeechStudio(root, sdk) {
   };
   function sync() {
     const m = model();
-    const chars = Array.from(el("Text").value).length;
     const limit = m?.limit || 300;
 
-    el("Size").textContent = chars + " / " + limit;
+    const tooLong = checkWriting(limit);
     el("NoteSize").textContent = Array.from(el("Note").value).length + " / 200";
     el("Summary").textContent = (languages[el("Lang").value] || "本地") + " · 1 条";
-    el("Generate").disabled = busy || stale || pending || !m || !el("Lang").value || !el("Voice").value || !el("Text").value.trim() || chars > limit;
+    el("Generate").disabled = busy || stale || pending || !m || !el("Lang").value || !el("Voice").value || !el("Text").value.trim() || tooLong;
     el("Generate").textContent = pending ? "等待回执" : "生成配音";
     el("Listen").disabled = busy || !el("Voice").value;
     el("Note").disabled = Boolean(emotionId);
@@ -380,6 +405,21 @@ function schedule() {
       if (ticket === epoch) { busy = false; sync(); notifyResize(); }
     }
   }
+  function enableDrop(zone, receive) {
+    zone.classList.add('vf-drop')
+    zone.ondragover = event => {
+      event.preventDefault()
+      zone.classList.add('is-over')
+    }
+    zone.ondragleave = () => zone.classList.remove('is-over')
+    zone.ondrop = event => {
+      event.preventDefault()
+      zone.classList.remove('is-over')
+      // Studio captured the trusted drop; no path or bytes in the SDK request.
+      receive((zone.dataset.dropTickets || '').split(',').filter(Boolean))
+    }
+  }
+
   function add(kind) {
     const voice = kind === "voice";
     if (!voice && emotionId) {
@@ -393,17 +433,69 @@ function schedule() {
       return message("请先填写声线名称。", true);
     }
     const ticket = epoch;
-    run(async () => {
-      message("请选择已获授权的单声道 WAV。");
-      const result = await call("import", { kind, engine: model().engine, ...(voice ? { label: name } : {}) });
-      if (ticket !== epoch) return;
-      if (voice) {
-        await refreshCatalog(result.voiceId);
-        if (el("Voice").value !== result.voiceId) throw new Error("VOICE_NOT_FOUND");
-        el("Label").value = "";
-      } else emotionId = result.emotionId;
-      message(voice ? "声线已就绪，可以试听。" : "情绪参考已添加。");
-    }, "导入未确认，请刷新声线并检查文件：单声道 PCM WAV，3–15 秒，不超过 2 MB。");
+    const dialog = root.ownerDocument.createElement("dialog");
+    dialog.className = "sc-import";
+    dialog.innerHTML = `<strong></strong>
+      <div class="vf-drop">
+        <p>将已获授权的 WAV 拖到这里</p>
+        <button type="button">选择文件</button>
+        <small>单声道 PCM · 3–15 秒 · 不超过 2 MiB</small>
+        <audio hidden controls></audio>
+      </div>
+      <p role="status"></p>
+      <div class="sc-line"><button type="button">取消</button><button type="button" class="primary" disabled>确认导入</button></div>`;
+    dialog.querySelector("strong").textContent = voice ? "添加声线" : "添加情绪参考";
+    const [choose, cancel, done] = dialog.querySelectorAll("button");
+    const audio = dialog.querySelector("audio");
+    const status = dialog.querySelector("[role=status]");
+    let selected;
+    function release(item) {
+      if (item) call("release", { handle: item.handle }).catch(() => {});
+    }
+    async function read(action, options) {
+      if (choose.disabled) return;
+      choose.disabled = done.disabled = true;
+      try {
+        const item = await call(action, options);
+        if (!dialog.open || ticket !== epoch) { release(item); return; }
+        release(selected);
+        selected = item;
+        audio.hidden = false;
+        audio.src = item.url;
+        status.textContent = "请试听，确认后才会导入。";
+      } catch {
+        status.textContent = "未添加，请检查 WAV 格式、时长和大小。";
+      } finally { choose.disabled = false; done.disabled = !selected; }
+    }
+    choose.onclick = () => read("pick");
+    enableDrop(dialog.querySelector(".vf-drop"), tickets => {
+      if (tickets.length !== 1) { status.textContent = "请只拖入一段 WAV。"; return; }
+      read("drop", { ticket: tickets[0] });
+    });
+    cancel.onclick = () => dialog.close();
+    dialog.ondragover = dialog.ondrop = event => event.preventDefault();
+    dialog.onclose = () => { audio.pause(); release(selected); dialog.remove(); };
+    root.append(dialog);
+    dialog.showModal();
+    done.onclick = () => {
+      if (!selected || ticket !== epoch || busy) return;
+      const handle = selected.handle;
+      selected = null;
+      dialog.close();
+      run(async () => {
+        let result;
+        try {
+          result = await call("import", { kind, handle, engine: model().engine, ...(voice ? { label: name } : {}) });
+        } finally { release({ handle }); }
+        if (ticket !== epoch) return;
+        if (voice) {
+          await refreshCatalog(result.voiceId);
+          if (el("Voice").value !== result.voiceId) throw new Error("VOICE_NOT_FOUND");
+          el("Label").value = "";
+        } else emotionId = result.emotionId;
+        message(voice ? "声线已就绪，可以试听。" : "情绪参考已添加。");
+      }, "导入未确认，请刷新声线并检查文件：单声道 PCM WAV，3–15 秒，不超过 2 MB。");
+    };
   }
   el("Generate").onclick = () => {
     const ticket = epoch;
@@ -412,10 +504,12 @@ function schedule() {
       message("正在提交配音…");
       sync();
       const receipt = await call("submit", {
+        ...sharing.take(),
         voiceId: el("Voice").value, engine: model().engine, text: el("Text").value, language: el("Lang").value,
         ...(emotionId ? { emotionId, alpha: Number(el("Alpha").value) } : { emotionText: el("Note").value })
       });
       if (ticket !== epoch) return;
+      sharing.received(receipt)
       pending = false;
       message("任务已接收，可以离开页面。");
       void refreshAll();
