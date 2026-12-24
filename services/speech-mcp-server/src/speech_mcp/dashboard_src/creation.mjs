@@ -572,6 +572,33 @@ function schedule() {
   }
   el("Refresh").onclick = reload;
   return {
+    start(trigger, open) {
+      if (!(el("Text").value || el("Note").value || el("Label").value || emotionId || manualLanguages.size || settings.size)) return open()
+      const dialog = trigger.ownerDocument.createElement('dialog')
+      dialog.className = 'media-draft'
+      dialog.setAttribute('aria-label', '创建音频')
+      dialog.innerHTML = `<form method="dialog">
+        <strong>创建音频</strong><button value="cancel" aria-label="关闭">×</button>
+        <p>新建会替换当前草稿，已有作品会保留。</p>
+        <footer><button value="new">确认新建</button><button value="resume" autofocus>继续草稿</button></footer>
+      </form>`
+      dialog.onclose = () => {
+        dialog.remove()
+        if (dialog.returnValue === 'new') {
+          for (const field of ["Text", "Note", "Label"]) el(field).value = ""
+          el("Alpha").value = "0.6"
+          el("Engine").selectedIndex = 0
+          el("Voice").selectedIndex = 0
+          manualLanguages.clear()
+          settings.clear()
+          emotionId = undefined
+          checkWriting()
+        } else if (dialog.returnValue !== 'resume') return
+        open()
+      }
+      trigger.after(dialog)
+      dialog.showModal()
+    },
     show() {
       if (visible) return;
       visible = true;

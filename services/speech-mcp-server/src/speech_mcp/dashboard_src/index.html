@@ -28,7 +28,6 @@
       <div class="media-brand"><strong>Speech MCP</strong><small>语音生成与试听</small></div>
       <nav id="appTabs" class="media-tabs" aria-label="Speech 菜单">
         <a class="media-tab active" data-app-tab="tasks" data-route="/tasks" href="/tasks" aria-current="page">作品 <span id="speechCount" class="work-count" hidden></span></a>
-        <a class="media-tab" data-app-tab="studio" data-route="/studio" href="/studio" hidden>创建与编辑</a>
         <a class="media-tab" data-app-tab="models" data-route="/models" href="/models">模型</a>
         <a class="media-tab" data-app-tab="mcp" data-route="/mcp" href="/mcp">MCP</a>
       </nav>
@@ -116,7 +115,7 @@
               <p>含 GPU Lease 排队、冷启动加载与实际推理耗时（queue_seconds + load_seconds + inference_seconds）。</p>
             </details>
           </div>
-          <button type="button" class="media-new" id="newSpeech" data-route="/studio" hidden>＋ 创建音频</button>
+          <button type="button" class="media-new" id="newSpeech" hidden>＋ 创建音频</button>
         </div>
         <div class="statuses" id="statuses"></div>
         <div id="gallery" class="gallery" data-roving-grid="true"></div>

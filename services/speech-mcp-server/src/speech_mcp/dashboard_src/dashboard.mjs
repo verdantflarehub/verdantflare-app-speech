@@ -1303,9 +1303,10 @@ function mount() {
     document.documentElement.dataset.embedded = "true";
     document.body.dataset.theme = state.sdk.theme.get();
     const initialRoute = state.sdk.navigation.get();
-    $('[data-app-tab="studio"]').hidden = false;
-    $("#newSpeech").hidden = false;
     speechCreator = createSpeechStudio($("#studio"), state.sdk);
+    const newSpeech = $("#newSpeech");
+    newSpeech.hidden = false;
+    newSpeech.onclick = () => speechCreator.start(newSpeech, () => applyRoute("/studio", true));
     state.routeRevision = initialRoute.revision;
     applyRoute(initialRoute.path, false);
 
