@@ -192,7 +192,39 @@ function createSpeechStudio(root, sdk) {
     select.innerHTML = items.map(([value, name]) => `<option value="${esc(value)}">${esc(name)}</option>`).join("");
     if (items.some(([key]) => key === previous)) select.value = previous;
   };
+  const manualLanguages = new Map();
+  function syncLanguage(submitting = false) {
+    const m = model();
+    if (!m?.languages.length) return true;
+    const lang = el("Lang");
+    const note = el("Note");
+    // Dialogue is content. Only an instruction in the separate performance field sets the language.
+    const text = emotionId ? "" : note.value.normalize("NFKC").replace(/“[^”]*”|「[^」]*」|"[^"]*"/gu, " ");
+    const requests = new Set();
+    const aliases = { 国语: "普通话", 广东话: "粤语", 英文: "英语", 日文: "日语", 韩文: "韩语" };
+    for (const part of text.split(/[,。;!?\n]/u)) {
+      if (/不要|不用|避免|不能|禁止|或|口音|腔调|模仿/.test(part)) continue;
+      const matches = part.matchAll(/(?:^|\s|用|以|使用|改成|切换到|语言[:为]?)\s*(普通话|国语|粤语|广东话|英文|英语|日语|日文|韩语|韩文)(?!歌|课|老师|单词)/gu);
+      for (const [, name] of matches) {
+        requests.add(aliases[name] || name);
+      }
+    }
+    const wanted = requests.size === 1 ? [...requests][0] : undefined;
+    const choice = wanted && m.languages.find(code => languages[code] === wanted);
+    const manual = manualLanguages.get(m.engine);
+    lang.value = m.languages.includes(manual) ? manual : choice || m.languages[0];
+    if (!submitting || !wanted) return true;
+    if (!choice) {
+      note.setCustomValidity("表演提示要求" + wanted + "，当前模型支持" + m.languages.map(code => languages[code] || code).join("、") + "。");
+      note.reportValidity();
+      note.setCustomValidity("");
+      return false;
+    }
+    return lang.value === choice ||
+      confirm("表演提示要求" + wanted + "，已选" + languages[lang.value] + "。确定按手动选择生成？取消可返回修改。");
+  }
   function sync() {
+    syncLanguage();
     const m = model();
     const limit = m?.limit || 300;
 
@@ -483,6 +515,7 @@ function schedule() {
     };
   }
   el("Generate").onclick = () => {
+    if (!syncLanguage(true)) return;
     const ticket = epoch;
     run(async () => {
       pending = true;
@@ -500,21 +533,23 @@ function schedule() {
       await history(false);
     }, "未能确认提交，请点「刷新」核对任务，不要重复提交。");
   };
-  el("Text").oninput = el("Note").oninput = el("Lang").onchange = sync;
+  el("Text").oninput = el("Note").oninput = sync;
+  el("Lang").onchange = () => {
+    manualLanguages.set(currentEngine, el("Lang").value);
+    sync();
+  };
   el("Engine").onchange = () => {
     const next = model();
     if (emotionId && !next?.emotion && !confirm("新模型不支持情绪音频。暂存当前选择并切换？")) {
       el("Engine").value = currentEngine;
       return;
     }
-    settings.set(currentEngine, {voice:el("Voice").value, lang:el("Lang").value, emotionId, alpha:el("Alpha").value});
+    settings.set(currentEngine, {voice:el("Voice").value, emotionId, alpha:el("Alpha").value});
     currentEngine = next?.engine;
     const saved = settings.get(currentEngine);
     emotionId = next?.emotion && !el("Note").value.trim() ? saved?.emotionId : undefined;
     el("Alpha").value = saved?.alpha ?? "0.6";
     fillVoice(saved?.voice);
-    if (next?.languages.includes(saved?.lang)) el("Lang").value = saved.lang;
-    sync();
   };
   el("Add").onclick = () => { el("Importer").hidden = !el("Importer").hidden; if (!el("Importer").hidden) el("Label").focus(); };
   el("Upload").onclick = () => add("voice");
