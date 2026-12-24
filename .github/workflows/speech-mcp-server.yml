@@ -15,7 +15,7 @@ concurrency:
 env:
   REGISTRY_ENDPOINT: ${{ secrets.REGISTRY_ENDPOINT_ALIYUN }}
   IMAGE_NAME: wod/verdantflare-app
-  IMAGE_VERSION: speech-mcp-server-v0.2.21
+  IMAGE_VERSION: speech-mcp-server-v0.2.22
 jobs:
   image:
     name: Build and publish speech service
@@ -56,3 +56,23 @@ jobs:
           cache-to: type=gha,mode=max,scope=speech-mcp-server
           provenance: false
           sbom: false
+      - name: Extract dashboard metadata from the published image
+        env:
+          IMAGE: ${{ steps.registry.outputs.image }}:${{ env.IMAGE_VERSION }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          docker run --rm -i --network none --read-only --user "$(id -u):$(id -g)" \
+            -v "$PWD/release:/out" --entrypoint python "$IMAGE" -B - <<'PY'
+          from speech_mcp.dashboard_assets import build_bundle
+          bundle = build_bundle()
+          data = [bundle['declaration_bytes'], bundle['index_bytes']]
+          for name, content in zip(('dashboard-declaration.json', 'asset-index.json'), data):
+              with open('/out/' + name, 'wb') as output:
+                  output.write(content)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: speech-mcp-dashboard
+          path: release/*.json
+          if-no-files-found: error
