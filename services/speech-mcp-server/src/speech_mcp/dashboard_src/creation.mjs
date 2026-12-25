@@ -400,7 +400,7 @@ function schedule() {
       stop();
       el("Title").textContent = label(task);
       const active = task.status === "pending" || task.status === "running";
-      el("Caption").textContent = status(task) + (active ? " · 可离开页面，稍后在「作品」查看。" : " · 查看详情了解原因");
+      el("Caption").textContent = status(task) + (active ? " · 可离开页面，稍后在「我的作品」查看。" : " · 查看详情了解原因");
       if (active) schedule();
     }
     sync();

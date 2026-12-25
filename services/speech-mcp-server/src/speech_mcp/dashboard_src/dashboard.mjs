@@ -953,8 +953,10 @@ async function refreshAll() {
     const ov = await apiRequest("GET", "/api/overview");
     state.overview = ov;
     state.tasks = ov.recent_tasks || [];
-    $("#speechCount").textContent = String(ov.kpis?.total_tasks ?? state.tasks.length);
-    $("#speechCount").hidden = false;
+    const workTotal = ov.kpis?.total_tasks;
+    if (Number.isSafeInteger(workTotal) && workTotal >= 0) {
+      $("#speechCount").textContent = String(workTotal);
+    }
     state.loadingInitial = false;
     clearBackoff();
     updateFilterOptions();
@@ -1065,7 +1067,10 @@ function applyRoute(rawPath, pushToHost = false) {
   $("#appHeader").hidden = false;
   $("#appTabs").hidden = false;
   const activeTab = ["tasks", "studio", "models", "mcp"].includes(section) ? section : "tasks";
-  const tabLabels = { tasks: "作品", studio: "创建与编辑", models: "模型", mcp: "MCP" };
+  if (activeTab === "studio" && !$("#tasks").hidden) {
+    state.savedScrollY = state.host ? state.host.getScroll() : window.scrollY;
+  }
+  const tabLabels = { tasks: "我的作品", studio: "创建与编辑", models: "模型", mcp: "MCP" };
   $("#crumbCurrent").textContent = tabLabels[activeTab];
   ["tasks", "studio", "models", "mcp"].forEach((id) => {
     $("#" + id).hidden = id !== activeTab;
