@@ -123,6 +123,71 @@ type Server struct {
 	tasks []TaskRecord
 }
 
+var speechArtifactID = regexp.MustCompile("^vfa1_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
+func speechArtifactSchema() map[string]any {
+	return map[string]any{"type": "string", "pattern": speechArtifactID.String()}
+}
+
+func speechUUID(value any) bool {
+	id, ok := value.(string)
+	return ok && speechArtifactID.MatchString("vfa1_"+id)
+}
+
+func validSpeechInputs(args map[string]any, tool string) bool {
+	for key, value := range args {
+		switch key {
+		case "world_voice":
+			world, ok := value.(map[string]any)
+			if !ok || len(world) != 2 || !speechUUID(world["asset_id"]) ||
+				!(speechUUID(world["version_id"]) || speechUUID(world["asset_version_id"])) {
+				return false
+			}
+		case "voice_profile", "lexicon_ref", "script_ref", "emotion_reference":
+		case "emotion_vector":
+			vector, ok := value.([]any)
+			if !ok || len(vector) != 8 || tool != "indextts2.synthesize" {
+				return false
+			}
+			for _, item := range vector {
+				if _, ok := item.(float64); !ok {
+					return false
+				}
+			}
+		case "shot_window_seconds":
+			if _, ok := value.(float64); !ok {
+				return false
+			}
+		case "engine":
+			if value != strings.TrimSuffix(tool, ".synthesize") {
+				return false
+			}
+		case "project_id", "revision_id", "text", "utterance_id", "language", "emotion_text", "idempotency_key", "request_id":
+			if _, ok := value.(string); !ok {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	_, world := args["world_voice"]
+	for _, name := range []string{"voice_profile", "lexicon_ref", "script_ref"} {
+		if v, ok := args[name]; ok {
+			id, ok := v.(string)
+			if !ok || !speechArtifactID.MatchString(id) || (name == "voice_profile" && world) {
+				return false
+			}
+		}
+	}
+	if v, ok := args["emotion_reference"]; ok {
+		fields, _ := v.(map[string]any)
+		id, _ := fields["artifact_id"].(string)
+		alpha, _ := fields["alpha"].(float64)
+		return tool == "indextts2.synthesize" && len(fields) == 2 && speechArtifactID.MatchString(id) && alpha > 0 && alpha <= 1
+	}
+	return true
+}
+
 func IndexTTS2Spec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "speech-indextts2",
@@ -135,21 +200,29 @@ func IndexTTS2Spec() OperatorSpec {
 			Description:    "Synthesize expressive Mandarin dialogue from reference voice profile via IndexTTS2.",
 			RequiredFields: []string{"project_id", "text"},
 			InputSchema: map[string]any{
-				"type": "object",
+				"type":                 "object",
+				"additionalProperties": false,
 				"properties": map[string]any{
-					"project_id":        map[string]any{"type": "string"},
-					"revision_id":       map[string]any{"type": "string"},
-					"utterance_id":      map[string]any{"type": "string"},
-					"text":              map[string]any{"type": "string"},
-					"language":          map[string]any{"type": "string", "enum": []string{"zh-CN"}},
-					"voice_profile":     map[string]any{"type": "object"},
-					"world_voice":       map[string]any{"type": "object"},
-					"emotion_vector":    map[string]any{"type": "array", "items": map[string]any{"type": "number"}},
-					"emotion_text":      map[string]any{"type": "string"},
-					"emotion_reference": map[string]any{"type": "object"},
-					"lexicon_ref":       map[string]any{"type": "object"},
-					"idempotency_key":   map[string]any{"type": "string"},
-					"request_id":        map[string]any{"type": "string"},
+					"project_id":          map[string]any{"type": "string"},
+					"revision_id":         map[string]any{"type": "string"},
+					"utterance_id":        map[string]any{"type": "string"},
+					"text":                map[string]any{"type": "string"},
+					"language":            map[string]any{"type": "string", "enum": []string{"zh-CN"}},
+					"voice_profile":       speechArtifactSchema(),
+					"engine":              map[string]any{"type": "string"},
+					"shot_window_seconds": map[string]any{"type": "number"},
+					"world_voice":         map[string]any{"type": "object"},
+					"emotion_vector":      map[string]any{"type": "array", "items": map[string]any{"type": "number"}},
+					"emotion_text":        map[string]any{"type": "string"},
+					"emotion_reference": map[string]any{"type": "object", "additionalProperties": false,
+						"required": []string{"artifact_id", "alpha"}, "properties": map[string]any{
+							"artifact_id": speechArtifactSchema(),
+							"alpha":       map[string]any{"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+						}},
+					"lexicon_ref":     speechArtifactSchema(),
+					"script_ref":      speechArtifactSchema(),
+					"idempotency_key": map[string]any{"type": "string"},
+					"request_id":      map[string]any{"type": "string"},
 				},
 				"required": []string{"project_id", "text"},
 			},
@@ -169,19 +242,23 @@ func CosyVoice3Spec() OperatorSpec {
 			Description:    "Synthesize multilingual expressive speech (zh-CN/yue-HK/ja-JP/ko-KR/en-US) via CosyVoice3.",
 			RequiredFields: []string{"project_id", "text"},
 			InputSchema: map[string]any{
-				"type": "object",
+				"type":                 "object",
+				"additionalProperties": false,
 				"properties": map[string]any{
-					"project_id":      map[string]any{"type": "string"},
-					"revision_id":     map[string]any{"type": "string"},
-					"utterance_id":    map[string]any{"type": "string"},
-					"text":            map[string]any{"type": "string"},
-					"language":        map[string]any{"type": "string", "enum": []string{"zh-CN", "yue-HK", "ja-JP", "ko-KR", "en-US"}},
-					"voice_profile":   map[string]any{"type": "object"},
-					"world_voice":     map[string]any{"type": "object"},
-					"emotion_text":    map[string]any{"type": "string"},
-					"lexicon_ref":     map[string]any{"type": "object"},
-					"idempotency_key": map[string]any{"type": "string"},
-					"request_id":      map[string]any{"type": "string"},
+					"project_id":          map[string]any{"type": "string"},
+					"revision_id":         map[string]any{"type": "string"},
+					"utterance_id":        map[string]any{"type": "string"},
+					"text":                map[string]any{"type": "string"},
+					"language":            map[string]any{"type": "string", "enum": []string{"zh-CN", "yue-HK", "ja-JP", "ko-KR", "en-US"}},
+					"voice_profile":       speechArtifactSchema(),
+					"engine":              map[string]any{"type": "string"},
+					"shot_window_seconds": map[string]any{"type": "number"},
+					"world_voice":         map[string]any{"type": "object"},
+					"emotion_text":        map[string]any{"type": "string"},
+					"lexicon_ref":         speechArtifactSchema(),
+					"script_ref":          speechArtifactSchema(),
+					"idempotency_key":     map[string]any{"type": "string"},
+					"request_id":          map[string]any{"type": "string"},
 				},
 				"required": []string{"project_id", "text"},
 			},
@@ -374,6 +451,10 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid task payload")
 			return
 		}
+		if !validSpeechInputs(req.Params, s.Spec.Tool.Name) {
+			writeErr(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid media reference")
+			return
+		}
 		if projectID == "" {
 			projectID = strings.TrimSpace(req.ProjectID)
 		}
@@ -463,6 +544,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32601, "message": "unknown tool"}})
 			return
 		}
+		if !validSpeechInputs(call.Arguments, call.Name) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32602, "message": "invalid_media_reference"}})
+			return
+		}
 		for _, reqField := range s.Spec.Tool.RequiredFields {
 			v, ok := call.Arguments[reqField]
 			if !ok || v == nil {
@@ -502,9 +587,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			"tool":            s.Spec.Tool.Name,
 			"created_at":      rec.CreatedAt,
 		}
-		for k, v := range rec.Result {
-			res[k] = v
-		}
+
 		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": res})
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32601, "message": "method not found"}})

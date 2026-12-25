@@ -76,3 +76,29 @@ func TestSpeechOperatorsMCPACLIdempotencyAndStopGate(t *testing.T) {
 		})
 	}
 }
+
+func TestFixedSpeechInputs(t *testing.T) {
+	id := "vfa1_00000000-0000-7000-8000-000000000001"
+	for _, spec := range []OperatorSpec{IndexTTS2Spec(), CosyVoice3Spec()} {
+		for _, args := range []map[string]any{{"audio_base64": "abc"}, {"content_ref": map[string]any{}}, {"world_voice": map[string]any{"content_ref": id}}} {
+			if validSpeechInputs(args, spec.Tool.Name) {
+				t.Fatal("unscoped input accepted")
+			}
+		}
+		for _, key := range []string{"voice_profile", "script_ref", "lexicon_ref"} {
+			if !validSpeechInputs(map[string]any{key: id}, spec.Tool.Name) ||
+				validSpeechInputs(map[string]any{key: map[string]any{"version_id": id[5:]}}, spec.Tool.Name) {
+				t.Fatal(key)
+			}
+		}
+		emotion := map[string]any{"artifact_id": id, "alpha": 0.5}
+		args := map[string]any{"emotion_reference": emotion}
+		if validSpeechInputs(args, spec.Tool.Name) != (spec.Tool.Name == "indextts2.synthesize") {
+			t.Fatal(spec.Tool.Name)
+		}
+		emotion["content_ref"] = id
+		if validSpeechInputs(args, spec.Tool.Name) {
+			t.Fatal("mixed identity")
+		}
+	}
+}

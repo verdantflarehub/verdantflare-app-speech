@@ -188,9 +188,7 @@ class Peers:
     @classmethod
     def contains_asset_ref(cls, opened, asset_id, version_id):
         refs = opened.get("manifest", {}).get("asset_refs")
-        if refs is None:
-            return
-        for item in refs:
+        for item in refs or ():
             item_ver = item.get("asset_version_id") or item.get("version_id")
             if item.get("asset_id") == asset_id and item_ver == version_id:
                 return
@@ -271,6 +269,8 @@ class Peers:
         manifest = asset.get("manifest") or {}
         files = manifest.get("files") or []
         by_path = {f.get("path"): f for f in files if isinstance(f, dict) and f.get("path")}
+        if len(by_path) != len(files):
+            raise Failure("invalid_reference_voice", 400)
         rv_entry = by_path.get("reference-voice.json")
         if not rv_entry or not rv_entry.get("content_ref"):
             raise Failure("invalid_reference_voice", 400)
@@ -278,7 +278,9 @@ class Peers:
         rv_doc = validate("reference_voice", strict_json(raw))
         # Verify audition file is present in manifest without reading consent.evidence_path.
         audition_path = rv_doc["audition"]["path"]
-        if audition_path not in by_path or rv_doc["audition"]["technical_status"] != "passed":
+        if (not by_path.get(audition_path, {}).get("content_ref")
+                or rv_doc["audition"]["technical_status"] != "passed"
+                or rv_doc["audition"]["listening_review"] != "approved"):
             raise Failure("invalid_reference_voice", 400)
         ref_path = rv_doc["reference"]["path"]
         ref_entry = by_path.get(ref_path)
@@ -309,15 +311,7 @@ class Peers:
         else:
             resolved_engine = engine
             binding = next((b for b in passed_speech if b.get("engine") == engine), None)
-            if binding is None and engine == "cosyvoice3":
-                fallback_speech = next((b for b in passed_speech if b.get("engine") == "indextts2"), None)
-                if fallback_speech is not None and model_manifest_sha256:
-                    binding = {
-                        "service_id": "speech",
-                        "engine": "cosyvoice3",
-                        "model_manifest_sha256": model_manifest_sha256,
-                        "result": "passed",
-                    }
+
         if binding is None:
             raise Failure("unverified_voice_engine", 400)
         if model_manifest_sha256 and binding["model_manifest_sha256"] != model_manifest_sha256:

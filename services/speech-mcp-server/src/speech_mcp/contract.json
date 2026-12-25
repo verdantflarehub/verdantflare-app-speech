@@ -212,6 +212,10 @@
         "arguments": {"type": "object"}
       }
     },
+    "fixed_artifact_id": {
+      "type": "string",
+      "pattern": "^vfa1_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
     "create": {
       "description": "speech.create target input. Exactly one voice source; at most one emotion input.",
       "type": "object",
@@ -232,7 +236,7 @@
           "maxLength": 128
         },
         "voice_profile": {
-          "$ref": "#/$defs/content_ref"
+          "$ref": "#/$defs/fixed_artifact_id"
         },
         "world_voice": {
           "$ref": "#/$defs/world_voice"
@@ -268,23 +272,23 @@
         "emotion_reference": {
           "type": "object",
           "properties": {
-            "content_ref": {
-              "$ref": "#/$defs/content_ref"
-            },
             "alpha": {
               "type": "number",
               "exclusiveMinimum": 0,
               "maximum": 1
+            },
+            "artifact_id": {
+              "$ref": "#/$defs/fixed_artifact_id"
             }
           },
           "required": [
-            "content_ref",
+            "artifact_id",
             "alpha"
           ],
           "additionalProperties": false
         },
         "lexicon_ref": {
-          "$ref": "#/$defs/content_ref"
+          "$ref": "#/$defs/fixed_artifact_id"
         },
         "shot_window_seconds": {
           "type": "number",
@@ -292,7 +296,7 @@
           "maximum": 180
         },
         "script_ref": {
-          "$ref": "#/$defs/content_ref"
+          "$ref": "#/$defs/fixed_artifact_id"
         }
       },
       "required": [
@@ -1544,20 +1548,8 @@
     "rate_content": {
       "type": "object",
       "properties": {
-        "version_id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "task_id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "content_ref": {
-          "$ref": "#/$defs/content_ref"
-        },
         "project_id": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/id"
         },
         "rating": {
           "type": "string",
@@ -1591,9 +1583,14 @@
             "string",
             "null"
           ]
+        },
+        "artifact_id": {
+          "$ref": "#/$defs/fixed_artifact_id"
         }
       },
       "required": [
+        "project_id",
+        "artifact_id",
         "rating"
       ],
       "additionalProperties": false

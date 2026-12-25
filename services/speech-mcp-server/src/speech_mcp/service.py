@@ -20,6 +20,9 @@ from .domain import (
     normalize_text,
     UUID7,
     output_receipt,
+    resolve_inputs,
+    public_profile,
+    fixed_id,
     public,
     validate,
 )
@@ -172,25 +175,13 @@ class Service:
         output_receipt(matches[0][1])
         return matches[0]
 
-    def find_row_by_version(self, version_id: str, *, p=None, project_id: str | None = None):
-        vid = (version_id or "").strip()
-        if not vid:
-            return None
-        candidates = []
-        if p is not None and hasattr(self.store, "list_for_principal"):
-            candidates = self.store.list_for_principal(p, project_id)
-        elif hasattr(self.store, "rows") and isinstance(self.store.rows, dict):
-            candidates = list(self.store.rows.values())
-        elif hasattr(self.store, "find_by_version"):
-            found = self.store.find_by_version(vid, project_id=project_id)
-            if found is not None:
-                candidates = [found]
-        for r in candidates:
-            if project_id and r.get("project_id") != project_id:
-                continue
-            if r.get("task_id") == vid or vid in self.row_version_ids(r):
-                return r
-        return None
+    def owned_task(self, p, task_id):
+        return self.store.owned_task(p, task_id) if p else None
+
+    async def authorize_rating(self, p, pid):
+        opened = await self.peers.open(p, pid, write=True)
+        if opened.get("project_id") != pid or opened.get("can_write") is False:
+            raise Failure("permission_denied", 403)
 
     def default_principal(self):
         if hasattr(self.store, "rows") and isinstance(self.store.rows, dict) and self.store.rows:
@@ -205,7 +196,13 @@ class Service:
         store = self.active_ratings()
         tid = str(row.get("task_id") or "")
         pid = str(row.get("project_id") or "")
-        all_ids = {tid, *self.row_version_ids(row)} - {"", primary_vid}
+        # A logical artifact can span several tasks. Only write this take's
+        # immutable output versions and task marker.
+        all_ids = {tid}
+        for entry in row["state"]["outputs"]:
+            if isinstance(entry, dict) and entry.get("content_ref"):
+                all_ids.add(entry["content_ref"]["version_id"])
+        all_ids -= {"", primary_vid}
         for cid in all_ids:
             if action == "rate":
                 store.rate_content(
@@ -239,11 +236,11 @@ class Service:
         p=None,
     ) -> dict:
         vid = (version_id or "").strip()
-        row = self.find_row_by_version(vid, p=p, project_id=project_id)
-        if row is None and p is not None:
-            row = self.find_row_by_version(vid, p=None, project_id=project_id)
-        if row is None:
-            raise TaskNotFound(f"NOT_FOUND: {vid}")
+        match = self.resolve_output(p, vid, project_id)
+        if not match:
+            raise TaskNotFound()
+        row, entry = match
+        vid = entry["content_ref"]["version_id"]
         pid = row["project_id"]
         tid = row["task_id"]
         store = self.active_ratings()
@@ -273,11 +270,11 @@ class Service:
         p=None,
     ) -> dict:
         vid = (version_id or "").strip()
-        row = self.find_row_by_version(vid, p=p, project_id=project_id)
-        if row is None and p is not None:
-            row = self.find_row_by_version(vid, p=None, project_id=project_id)
-        if row is None:
-            raise TaskNotFound(f"NOT_FOUND: {vid}")
+        match = self.resolve_output(p, vid, project_id)
+        if not match:
+            raise TaskNotFound()
+        row, entry = match
+        vid = entry["content_ref"]["version_id"]
         pid = row["project_id"]
         tid = row["task_id"]
         store = self.active_ratings()
@@ -314,7 +311,7 @@ class Service:
                 "title": clean_title,
                 "task": updated if isinstance(updated, dict) else None,
             }
-        row = self.find_row_by_version(task_id, p=p)
+        row = self.owned_task(p, task_id)
         if row is None:
             raise TaskNotFound("task_not_found", 404)
         row["title"] = clean_title
@@ -352,9 +349,7 @@ class Service:
         clean_action = str(action or "").strip().lower()
         if clean_action not in ("mark", "clear"):
             raise Failure("invalid_arguments", 400)
-        row = self.find_row_by_version(task_id, p=p)
-        if row is None and p is not None:
-            row = self.find_row_by_version(task_id, p=None)
+        row = self.owned_task(p, task_id)
         if row is None:
             raise TaskNotFound("task_not_found", 404)
         actor = (
@@ -362,7 +357,10 @@ class Service:
             or ((p or {}).get("subject_id") or "").strip()
             or "studio-user"
         )
-        primary_vid = self.primary_version_id(row) or task_id
+        primary_vid = next((entry["content_ref"]["version_id"] for entry in row["state"]["outputs"]
+                            if entry.get("content_ref") and entry["mime"].startswith("audio/")), None)
+        if not primary_vid:
+            raise TaskNotFound()
         if clean_action == "mark":
             rec = self.mark_content_rating(
                 primary_vid,
@@ -483,7 +481,11 @@ class Service:
             fail.deprecated_alias = True
             fail.canonical_tool = canonical_tool
             raise fail
-        res = dict(body.get("result") or {})
+        result = body.get("result") or {}
+        if not result.get("task_id") or result.get("project_id") != args["project_id"]:
+            raise Failure("invalid_operator_receipt", 502)
+        res = {k: result[k] for k in ("task_id", "project_id", "idempotency_key", "status", "created_at")
+               if k in result}
         res["deprecated_alias"] = True
         res["canonical_tool"] = canonical_tool
         res["operator_app_id"] = operator_app_id
@@ -539,16 +541,11 @@ class Service:
         validate(action, values, quote=True)
         pid = values.get("project_id")
         if action == "rate_content":
-            ref = values.get("content_ref", {})
-            target = values.get("version_id") or ref.get("version_id") or ref.get("artifact_id") or values.get("task_id")
-            if not target:
-                raise Failure("invalid_arguments")
-            row = await asyncio.to_thread(self.find_row_by_version, target, p=p, project_id=pid)
-            if not row:
-                raise Failure("not_found", 404)
-            pid = row["project_id"]
-        if pid:
-            await self.peers.open(p, pid, values.get("revision_id"), write=action == "create")
+            await self.rating_target(p, values)
+        elif pid:
+            opened = await self.peers.open(p, pid, values.get("revision_id"), write=action == "create")
+            if action == "create":
+                resolve_inputs(opened, values)
         if action in ("status", "result"):
             if "idempotency_key" in values:
                 row = await asyncio.to_thread(self.store.by_key, p, pid, values["idempotency_key"])
@@ -572,6 +569,14 @@ class Service:
         return {"tool": tool, "estimated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                 "basis": basis, "status": "unknown" if items else "free",
                 "items": items, "reason": reason, "points": None}
+
+    async def rating_target(self, p, args):
+        pid = args["project_id"]
+        match = await asyncio.to_thread(self.resolve_output, p, args["artifact_id"], pid)
+        if not match or match[1]["mime"] not in ("audio/wav", "audio/x-wav"):
+            raise TaskNotFound()
+        await self.authorize_rating(p, pid)
+        return match
 
     async def call(self, name, args, p):
         action = name.removeprefix("speech.")
@@ -604,22 +609,11 @@ class Service:
                 },
             )
         if action == "rate_content":
-            vid = str(args.get("version_id") or "").strip()
-            if not vid and isinstance(args.get("content_ref"), dict):
-                vid = str(args["content_ref"].get("version_id") or args["content_ref"].get("artifact_id") or "").strip()
-            if not vid and args.get("task_id"):
-                vid = str(args["task_id"]).strip()
-            if not vid:
-                raise TaskNotFound("NOT_FOUND: version_id is required")
-            project_hint = args.get("project_id")
-            row = await asyncio.to_thread(self.find_row_by_version, vid, p=p, project_id=project_hint)
-            if row is None and p is not None:
-                row = await asyncio.to_thread(self.find_row_by_version, vid, p=None, project_id=project_hint)
-            if row is None:
-                raise TaskNotFound(f"NOT_FOUND: {vid}")
+            row, entry = await self.rating_target(p, args)
+            vid = entry["content_ref"]["version_id"]
             pid = row["project_id"]
             tid = row["task_id"]
-            actor_id = (p or {}).get("subject_id") or (p or {}).get("user_id") or "skill:k09"
+            actor_id = p["subject_id"]
             store = self.active_ratings()
             res = store.rate_content(
                 version_id=vid,
@@ -631,7 +625,7 @@ class Service:
                 evaluator_model=args.get("evaluator_model"),
                 rated_by=actor_id,
                 task_id=tid,
-                content_ref=args.get("content_ref"),
+                content_ref=entry["content_ref"],
             )
             self._sync_rating_across_row(
                 row,
@@ -643,15 +637,14 @@ class Service:
                 rubric_version=args.get("rubric_version", "rubric v1.0"),
                 evaluator_model=args.get("evaluator_model"),
                 rated_by=actor_id,
-                content_ref=args.get("content_ref"),
             )
-            return res
+            return {k: v for k, v in res.items() if k not in ("version_id", "content_ref")} | {
+                "artifact_id": args["artifact_id"]}
         if action == "list":
             pid = args.get("project_id")
             if pid and self.peers is not None and getattr(self.peers, "open", None) is not None:
                 await self.peers.open(p, pid, write=False)
-            eff_p = p or self.default_principal()
-            rows = await asyncio.to_thread(self.store.list_for_principal, eff_p, pid) if eff_p else []
+            rows = await asyncio.to_thread(self.store.list_for_principal, p, pid) if p else []
             visible = [r for r in rows if not self.is_row_nsfw(r)]
             if args.get("status"):
                 visible = [r for r in visible if r.get("status") == args["status"]]
@@ -668,6 +661,7 @@ class Service:
         pid = args["project_id"]
         opened = await self.peers.open(p, pid, args.get("revision_id"), write=action == "create")
         if action == "voices":
+            resolve_inputs(opened, args)
             voices = []
             preferred_hashes = {
                 "indextts2": self.expected_model_hash_for_voice("indextts2"),
@@ -691,7 +685,7 @@ class Service:
                         "voice_source": "world",
                         "world_voice": voice_source["world_voice"],
                         "reference_sha256": voice_source["reference_sha256"],
-                        **profile,
+                        **public_profile(profile),
                         "compatible": bool(expected_hash) and profile["model_manifest_sha256"] == expected_hash,
                     })
                 except Failure as error:
@@ -713,9 +707,9 @@ class Service:
                     voices.append({
                         "voice_source": "project_candidate",
                         "path": file["path"],
-                        "voice_profile": file["content_ref"],
+                        "voice_profile": fixed_id(file["content_ref"]),
                         "profile_sha256": sha,
-                        **profile,
+                        **public_profile(profile),
                         "compatible": bool(expected_hash) and profile["model_manifest_sha256"] == expected_hash,
                     })
                 except Failure as error:
@@ -736,18 +730,21 @@ class Service:
                 raise Failure("result_not_ready", 409)
             return public(row, filter_nsfw_outputs=self.active_ratings())
         req_engine = args.get("engine") or "indextts2"
+        resolved = resolve_inputs(opened, args)
         op_url, canonical_tool, op_app_id = self.operator_mcp_for(req_engine)
-        if op_url and not getattr(self.scheduler, "enabled", False):
-            return await self._forward_to_operator_mcp(op_url, canonical_tool, op_app_id, args, p)
-        prior = await asyncio.to_thread(self.store.existing, p, args)
-        if prior:
-            return public(prior, filter_nsfw_outputs=self.active_ratings())
+        forward = op_url and not getattr(self.scheduler, "enabled", False)
+        public_args, args = args, resolved
+        if not forward:
+            prior = await asyncio.to_thread(self.store.existing, p, args)
+            if prior:
+                if self.is_row_nsfw(prior):
+                    raise TaskNotFound()
+                return public(prior, filter_nsfw_outputs=self.active_ratings())
         if args.get("script_ref"):
             self.peers.contains(opened, args["script_ref"])
             await self.peers.content(p, args["script_ref"], pid, args["revision_id"], 1 << 20)
         req_engine = args.get("engine") or "indextts2"
         target_model_hash = self.model_hash_for(req_engine)
-        target_runtime = self.runtime_for(req_engine)
         if args.get("world_voice"):
             profile, voice_source, _ = await self.peers.world_voice(
                 p, opened, args["world_voice"],
@@ -765,9 +762,9 @@ class Service:
             profile_sha = voice_source["reference_sha256"]
         else:
             profile, profile_sha = await self.peers.profile(p, opened, pid, args["revision_id"], args["voice_profile"])
-            if req_engine == "cosyvoice3" and profile.get("engine") != "cosyvoice3":
-                profile = {**profile, "engine": "cosyvoice3", "model_manifest_sha256": target_model_hash}
-            elif profile["model_manifest_sha256"] != target_model_hash:
+            if profile.get("engine") != req_engine:
+                raise Failure("unverified_voice_engine", 400)
+            if profile["model_manifest_sha256"] != target_model_hash:
                 raise Failure("model_version_changed", 409)
             # Validate the actual immutable reference before accepting durable work.
             audio, meta = await self.peers.content(p, profile["reference"]["content_ref"], pid, args["revision_id"], 2 << 20)
@@ -793,6 +790,9 @@ class Service:
         text_record = build_text_record(args["text"], entries)
         if len(text_record["sent"]) > 500 or not text_record["sent"]:
             raise Failure("invalid_text")
+        if forward:
+            return await self._forward_to_operator_mcp(op_url, canonical_tool, op_app_id, public_args, p)
+        target_runtime = self.runtime_for(req_engine)
         input_digest = compute_input_digest(text_record["sent"], voice_source, target_model_hash, args)
         # A managed runtime may be scaled to zero. Persist validated work first;
         # the worker owns its lease, startup and actual model verification.

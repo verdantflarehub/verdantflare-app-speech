@@ -90,6 +90,9 @@ class MemoryStore:
     def dashboard_rows(self, p, project_id=None):
         return [r for r in self.rows.values() if r["principal"]["organization_id"] == p["organization_id"]
                 and (not project_id or r["project_id"] == project_id)]
+    def owned_task(self, p, task_id):
+        return next((r for r in self.list_for_principal(p) if r["task_id"] == task_id), None)
+
     def output_candidates(self, p, version, *, fixed, project_id=None):
         return [r for r in self.list_for_principal(p, project_id) if r["status"] == "succeeded"]
 
@@ -195,9 +198,20 @@ class MemoryStore:
         return {"status": "deleted", "task_id": task_id}
 
 
+def fixed_request(req):
+    return req | {"voice_profile": "vfa1_" + req["voice_profile"]["version_id"]}
+
+
+def revision(req):
+    return dict(project_id=req["project_id"], revision_id=req["revision_id"],
+                head_revision_id=req["revision_id"], can_write=True,
+                manifest={"files": [{"path": "speech/voices/sample/profile.json", "content_ref": req["voice_profile"]}]})
+
+
 class ContractTests(unittest.TestCase):
     def test_unknown_capabilities_and_vectors_rejected(self):
         _, req, _ = fixture()
+        req = fixed_request(req)
         validate("create", req)
         for extra in ({"speed": 1.2}, {"target_duration": 8}, {"emotion_vector": [0.4] * 8}, {"emotion_vector": [True] * 8}, {"language": "en-US"}):
             with self.assertRaises(Failure): validate("create", req | extra)
@@ -212,7 +226,8 @@ class ContractTests(unittest.TestCase):
 
     def test_emotion_modes_mutually_exclusive(self):
         _, req, _ = fixture()
-        emo_ref = {"content_ref": {k: new_id() for k in ("store_id", "artifact_id", "version_id")}, "alpha": 0.7}
+        req = fixed_request(req)
+        emo_ref = {"artifact_id": "vfa1_" + new_id(), "alpha": 0.7}
         validate("create", req | {"emotion_vector": [0.1] * 8})
         validate("create", req | {"emotion_text": "低沉克制、带一点颤抖"})
         validate("create", req | {"emotion_reference": emo_ref})
@@ -225,6 +240,7 @@ class ContractTests(unittest.TestCase):
 
     def test_world_voice_and_voice_profile_mutually_exclusive(self):
         _, req, _ = fixture()
+        req = fixed_request(req)
         wv = {"asset_id": new_id(), "version_id": new_id()}
         req_wv = {k: v for k, v in req.items() if k != "voice_profile"} | {"world_voice": wv}
         validate("create", req_wv)
@@ -268,7 +284,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.p, self.req, self.row = fixture()
         self.store = MemoryStore(self.row)
         self.peers = AsyncMock()
-        self.peers.open.return_value = {"head_revision_id": self.req["revision_id"], "can_write": True}
+        self.peers.open.return_value = revision(self.req)
         self.peers.profile.return_value = (self.row["state"]["profile"], "b" * 64)
         self.peers.content.return_value = (b"audio", {"mime": "audio/wav"})
         self.peers.runtime.json.return_value = {"ready": True, "model_manifest_sha256": "a" * 64}
@@ -276,7 +292,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_budget_no_submission_or_reference_read(self):
         for engine in ("indextts2", "cosyvoice3"):
-            args = dict(self.req, engine=engine, text="第一句。\n第二句。")
+            args = dict(fixed_request(self.req), engine=engine, text="第一句。\n第二句。")
             del args["idempotency_key"]
             result = await self.svc.call("speech.budget", {"tool": "speech.create", "arguments": args}, self.p)
             self.assertEqual(result["status"], "unknown")
@@ -331,7 +347,6 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         for action, values in [
             ("voices", {"project_id": pid, "revision_id": self.req["revision_id"]}),
             ("capabilities", {}), ("result", task), ("status", task),
-            ("rate_content", dict(task, rating="general")),
         ]:
             result = await self.svc.call("speech.budget", {"tool": "speech." + action, "arguments": values}, self.p)
             self.assertEqual(result["status"], "free")
@@ -351,18 +366,46 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(eng["ready"])
         self.assertEqual(eng["emotion_inputs"], ["emotion_vector", "emotion_text", "emotion_reference"])
 
+    async def test_fixed_inputs_require_exact_revision_and_unambiguous_direct_files(self):
+        args = fixed_request(self.req)
+        opened = self.peers.open.return_value
+        with self.assertRaises(Failure):
+            await self.svc.call("speech.create", self.req, self.p)
+        with self.assertRaisesRegex(Failure, "project_revision_mismatch"):
+            await self.svc.call("speech.create", args | {"revision_id": new_id()}, self.p)
+        with self.assertRaisesRegex(Failure, "reference_not_in_revision"):
+            await self.svc.call("speech.create", args | {"script_ref": "vfa1_" + new_id()}, self.p)
+        files = opened["manifest"]["files"]
+        files.append({"content_ref": self.req["voice_profile"] | {"artifact_id": new_id()}})
+        with self.assertRaisesRegex(Failure, "reference_not_in_revision"):
+            await self.svc.call("speech.create", args, self.p)
+        files.pop()
+        self.peers.profile.assert_not_called()
+        self.assertIsNone(self.store.prior)
+        emotion = {k: new_id() for k in ("store_id", "artifact_id", "version_id")}
+        files.append({"content_ref": emotion})
+        args["emotion_reference"] = {"artifact_id": "vfa1_" + emotion["version_id"], "alpha": 0.5}
+        self.peers.contains = Peers.contains
+        reply = await self.svc.call("speech.create", args, self.p)
+        self.assertEqual(reply["voice_source"]["voice_profile"], args["voice_profile"])
+        self.assertEqual(self.store.row["request"]["emotion_reference"]["content_ref"], emotion)
+        self.assertEqual(reply["listening_review"], "pending")
+        files.pop()
+        with self.assertRaisesRegex(Failure, "reference_not_in_revision"):
+            await self.svc.call("speech.create", args, self.p)
+
     async def test_create_idempotency_and_model_mismatch(self):
-        first = await self.svc.call("speech.create", self.req, self.p)
+        first = await self.svc.call("speech.create", fixed_request(self.req), self.p)
         self.peers.profile.reset_mock()
-        second = await self.svc.call("speech.create", self.req, self.p)
+        second = await self.svc.call("speech.create", fixed_request(self.req), self.p)
         self.assertEqual(first["task_id"], second["task_id"])
         self.peers.profile.assert_not_awaited()
         with self.assertRaisesRegex(Failure, "idempotency_conflict"):
-            await self.svc.call("speech.create", self.req | {"text": "别出声。"}, self.p)
+            await self.svc.call("speech.create", fixed_request(self.req) | {"text": "别出声。"}, self.p)
         self.store.prior = None
         self.peers.runtime.json.return_value = {"ready": True, "model_manifest_sha256": "c" * 64}
         with self.assertRaisesRegex(Failure, "model_version_changed"):
-            await self.svc.call("speech.create", self.req, self.p)
+            await self.svc.call("speech.create", fixed_request(self.req), self.p)
 
     async def test_world_voice_create_and_emotion_text(self):
         aid, vid = new_id(), new_id()
@@ -393,6 +436,9 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             "world_voice": {"asset_id": aid, "version_id": vid},
             "emotion_text": "克制冷静",
         }
+        with self.assertRaisesRegex(Failure, "reference_outside_revision"):
+            await self.svc.call("speech.create", req_wv, self.p)
+        self.peers.open.return_value["manifest"]["asset_refs"] = [{"asset_id": aid, "asset_version_id": vid}]
         created = await self.svc.call("speech.create", req_wv, self.p)
         self.assertEqual(created["status"], "pending")
         self.assertEqual(self.store.row["state"]["voice_source"]["kind"], "world")
@@ -400,7 +446,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_lookup_by_original_key_is_read_only(self):
         self.svc.gpu = SimpleNamespace(enabled=True)
-        created = await self.svc.call("speech.create", self.req, self.p)
+        created = await self.svc.call("speech.create", fixed_request(self.req), self.p)
         args = {k: self.req[k] for k in ("project_id", "idempotency_key")}
         found = await self.svc.call("speech.status", args, self.p)
         self.assertEqual(found["task_id"], created["task_id"])
@@ -418,8 +464,8 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
     async def test_managed_cold_start_accepts_once_without_runtime_access(self):
         self.svc.gpu = SimpleNamespace(enabled=True)
         self.peers.runtime.json.side_effect = Failure("dependency_unavailable", 503, True)
-        first = await self.svc.call("speech.create", self.req, self.p)
-        second = await self.svc.call("speech.create", self.req, self.p)
+        first = await self.svc.call("speech.create", fixed_request(self.req), self.p)
+        second = await self.svc.call("speech.create", fixed_request(self.req), self.p)
         self.assertEqual(first["task_id"], second["task_id"])
         self.peers.runtime.json.assert_not_awaited()
         self.peers.content.assert_awaited_once()
@@ -429,7 +475,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.svc.gpu = SimpleNamespace(enabled=True)
         self.peers.content.return_value = (b"wrong audio", {"mime": "audio/wav"})
         with self.assertRaisesRegex(Failure, "reference_integrity_failed"):
-            await self.svc.call("speech.create", self.req, self.p)
+            await self.svc.call("speech.create", fixed_request(self.req), self.p)
         self.assertIsNone(self.store.prior)
         self.peers.runtime.json.assert_not_awaited()
 
@@ -722,7 +768,21 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Failure, "unverified_voice_engine"):
             await peers.world_voice(self.p, opened, {"asset_id": aid, "version_id": vid}, engine="indextts2")
 
-        # 4. CosyVoice3 reuses verified speech reference voice with cosyvoice3 model hash
+        # 4. Each engine needs its own verified binding and an approved World audition.
+        peers.asset_content = fake_asset_content
+        with self.assertRaisesRegex(Failure, "unverified_voice_engine"):
+            await peers.world_voice(self.p, opened, {"asset_id": aid, "version_id": vid},
+                                    engine="cosyvoice3", model_manifest_sha256="e" * 64)
+        evidence = base_doc["consent"].pop("evidence_path")
+        with self.assertRaisesRegex(Failure, "invalid_arguments"):
+            await peers.world_voice(self.p, opened, {"asset_id": aid, "version_id": vid})
+        base_doc["consent"]["evidence_path"] = evidence
+        base_doc["audition"]["listening_review"] = "pending"
+        with self.assertRaisesRegex(Failure, "invalid_reference_voice"):
+            await peers.world_voice(self.p, opened, {"asset_id": aid, "version_id": vid})
+        base_doc["audition"]["listening_review"] = "approved"
+        base_doc["engines"].append(base_doc["engines"][0] | {
+            "engine": "cosyvoice3", "model_manifest_sha256": "e" * 64})
         peers.asset_content = fake_asset_content
         cosy_prof, cosy_vs, _ = await peers.world_voice(
             self.p, opened, {"asset_id": aid, "version_id": vid}, engine="cosyvoice3", model_manifest_sha256="e" * 64
@@ -741,6 +801,10 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["engine"] for e in caps["engines"]], ["indextts2", "cosyvoice3"])
         self.assertEqual(caps["engines"][1]["languages"], ["zh-CN", "yue-HK", "ja-JP", "ko-KR", "en-US"])
 
+        with self.assertRaisesRegex(Failure, "unverified_voice_engine"):
+            await svc.call("speech.create", fixed_request(self.req) | {"engine": "cosyvoice3"}, self.p)
+        profile, sha = self.peers.profile.return_value
+        self.peers.profile.return_value = (profile | {"engine": "cosyvoice3", "model_manifest_sha256": "e" * 64}, sha)
         for lang, text in [
             ("yue-HK", "多谢大家！"),
             ("ja-JP", "ありがとうございました！"),
@@ -750,8 +814,8 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         ]:
             self.store.prior = None
             req_cosy = self.req | {"engine": "cosyvoice3", "language": lang, "text": text, "idempotency_key": f"cosy-{lang}"}
-            validate("create", req_cosy)
-            res = await svc.call("speech.create", req_cosy, self.p)
+            validate("create", fixed_request(req_cosy))
+            res = await svc.call("speech.create", fixed_request(req_cosy), self.p)
             self.assertEqual(res["status"], "pending")
             self.assertEqual(self.store.row["state"]["profile"]["engine"], "cosyvoice3")
             self.assertEqual(self.store.row["state"]["profile"]["model_manifest_sha256"], "e" * 64)
@@ -788,6 +852,11 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             {"project_id": self.req["project_id"], "revision_id": self.req["revision_id"]},
             self.p,
         )
+        for voice in listed["voices"]:
+            self.assertNotIn("content_ref", voice["reference"])
+            self.assertTrue(voice["reference"]["artifact_id"].startswith("vfa1_"))
+            if voice["voice_source"] == "project_candidate":
+                self.assertEqual(voice["voice_profile"], "vfa1_" + ref["version_id"])
         by_id = {v["voice_id"]: v["compatible"] for v in listed["voices"]}
         self.assertEqual(by_id, {"world-cosy": True, "cosy-en": True, "index-zh": True, "stale-cosy": False})
 

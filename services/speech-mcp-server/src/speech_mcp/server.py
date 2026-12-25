@@ -115,12 +115,6 @@ def applications(service, mcp_token, registry=None, start_worker=True):
                 }
         raise Failure("invalid_identity", 403)
 
-    def try_principal(request: Request):
-        try:
-            return request_principal(request, allow_fallback=True)
-        except Failure:
-            return None
-
     async def read(request, *, allow_empty: bool = False):
         raw = bytearray()
         async for chunk in request.stream():
@@ -223,7 +217,7 @@ def applications(service, mcp_token, registry=None, start_worker=True):
     @mcp.post("/api/tasks/{task_id}/content-rating")
     @mcp.post("/speech/api/tasks/{task_id}/content-rating")
     async def api_task_content_rating(task_id: str, request: Request):
-        p = request_principal(request, allow_fallback=True)
+        p = request_principal(request)
         body = await read(request, allow_empty=True)
         if not isinstance(body, dict):
             raise Failure("invalid_arguments", 400)
@@ -311,8 +305,15 @@ def applications(service, mcp_token, registry=None, start_worker=True):
             request.headers.get("x-user-id", "").strip()
             or str(body.get("actor_user_id") or body.get("user_id") or body.get("actor_id") or "").strip()
         )
-        p = try_principal(request)
+        p = request_principal(request)
         try:
+            match = await asyncio.to_thread(service.resolve_output, p, version_id, project_id)
+            if not match:
+                raise TaskNotFound()
+            project_id = match[0]["project_id"]
+            if request.headers.getlist("x-project-id") not in ([], [project_id]):
+                raise Failure("project_scope_mismatch", 400)
+            await service.authorize_rating(p, project_id)
             rec = await asyncio.to_thread(
                 service.clear_content_rating,
                 version_id,
@@ -344,8 +345,15 @@ def applications(service, mcp_token, registry=None, start_worker=True):
             request.headers.get("x-user-id", "").strip()
             or str(body.get("actor_user_id") or body.get("user_id") or body.get("actor_id") or "").strip()
         )
-        p = try_principal(request)
+        p = request_principal(request)
         try:
+            match = await asyncio.to_thread(service.resolve_output, p, version_id, project_id)
+            if not match:
+                raise TaskNotFound()
+            project_id = match[0]["project_id"]
+            if request.headers.getlist("x-project-id") not in ([], [project_id]):
+                raise Failure("project_scope_mismatch", 400)
+            await service.authorize_rating(p, project_id)
             rec = await asyncio.to_thread(
                 service.mark_content_rating,
                 version_id,

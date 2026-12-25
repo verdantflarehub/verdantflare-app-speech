@@ -58,10 +58,6 @@ def strict_json(data):
 
 
 def validate(kind, value, *, quote=False):
-    if kind == "rate_content" and not quote:
-        if not isinstance(value, dict):
-            raise Failure("invalid_arguments")
-        return value
     schema = {"$ref": "#/$defs/" + kind, "$defs": CONTRACT["$defs"]}
     if quote and kind == "create":
         spec = CONTRACT["$defs"][kind]
@@ -260,14 +256,57 @@ DESCRIPTIONS = {
     "voices": "List World reference-voice assets and project candidate voice profiles in a readable project revision.",
     "create": "Generate one speech dialogue or narration take (Chinese Mandarin, Cantonese, Japanese, Korean, or English) using a pinned World reference voice or project voice profile.",
     "status": "Recover the original speech task, phase, timings, and review state. Do not resubmit inference after an archive failure.",
-    "result": "Return central Artifact ContentRefs for a completed speech take. Download through artifact.read and explicitly archive in the same Project.",
+    "result": "Return fixed Artifact IDs per audio and report slot. Read with artifact.read and link the existing versions to the project.",
     "list": "List speech tasks for the caller (NSFW items are unconditionally excluded from MCP responses).",
-    "rate_content": "Record content rating (general or nsfw) for a speech task or output artifact version. Add-only; cannot clear an existing nsfw rating.",
+    "rate_content": "Record content rating (general or nsfw) for a fixed Speech audio output in its project. Add-only; cannot clear an existing nsfw rating.",
 }
 TOOLS = [{"name": "speech." + k, "description": v,
           "inputSchema": {**CONTRACT["$defs"][k], "$defs": CONTRACT["$defs"]}}
          for k, v in DESCRIPTIONS.items()]
 SPEECH_TOOLS_SCHEMA = TOOLS
+
+
+def fixed_id(ref):
+    validate("content_ref", ref)
+    return "vfa1_" + ref["version_id"]
+
+
+def public_profile(profile):
+    reference = dict(profile["reference"])
+    reference["artifact_id"] = fixed_id(reference.pop("content_ref"))
+    return profile | {"reference": reference}
+
+
+def resolve_inputs(opened, args):
+    """Expand only direct files in this authorized, immutable revision."""
+    if opened.get("project_id") != args["project_id"] or opened.get("revision_id") != args["revision_id"]:
+        raise Failure("project_revision_mismatch", 409)
+    manifest = opened["manifest"]
+    if args.get("world_voice"):
+        world = args["world_voice"]
+        versions = {world[k] for k in ("version_id", "asset_version_id") if k in world}
+        if len(versions) != 1 or not any(
+                item.get("asset_id") == world["asset_id"]
+                and (item.get("asset_version_id") or item.get("version_id")) in versions
+                for item in manifest.get("asset_refs") or []):
+            raise Failure("reference_outside_revision", 403)
+    files = manifest.get("files") or []
+
+    def resolve(identifier):
+        refs = [file["content_ref"] for file in files if file.get("content_ref")
+                and file["content_ref"].get("version_id") == identifier[5:]]
+        if not refs or any(ref != refs[0] for ref in refs) or fixed_id(refs[0]) != identifier:
+            raise Failure("reference_not_in_revision", 403)
+        return refs[0]
+
+    resolved = dict(args)
+    for name in ("voice_profile", "script_ref", "lexicon_ref"):
+        if name in args:
+            resolved[name] = resolve(args[name])
+    if "emotion_reference" in args:
+        emotion = args["emotion_reference"]
+        resolved["emotion_reference"] = {"content_ref": resolve(emotion["artifact_id"]), "alpha": emotion["alpha"]}
+    return resolved
 
 
 def output_receipt(entry):
@@ -303,7 +342,10 @@ def public(row, *, filter_nsfw_outputs=None):
     if state.get("timings"):
         out["timings"] = state["timings"]
     if state.get("voice_source"):
-        out["voice_source"] = state["voice_source"]
+        source = dict(state["voice_source"])
+        if "voice_profile" in source:
+            source["voice_profile"] = fixed_id(source["voice_profile"])
+        out["voice_source"] = source
     if row.get("last_error"):
         out["error"] = {
             "code": row["last_error"],

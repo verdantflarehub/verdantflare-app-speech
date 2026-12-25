@@ -194,7 +194,7 @@ func TestPostgresLedgerReinstallRecoveryEtcdAndStudioBundleParity(t *testing.T) 
 			srv1.StudioToken = "studio-secret-token-0123456789abcdef0123456789"
 
 			// Submit task into PG ledger before default remove
-			uiPayload := `{"projectId":"prj-s9","idempotencyKey":"s9-key-1","sourceArtifactId":"art-s9","params":{"source_artifact_id":"art-s9","prompt":"s9"}}`
+			uiPayload := `{"projectId":"prj-s9","idempotencyKey":"s9-key-1","params":{"voice_profile":"vfa1_00000000-0000-7000-8000-000000000001","text":"s9"}}`
 			reqCreate := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewBufferString(uiPayload))
 			reqCreate.Header.Set("X-User-Id", "u1")
 			reqCreate.Header.Set("X-Organization-Id", "org-s9")

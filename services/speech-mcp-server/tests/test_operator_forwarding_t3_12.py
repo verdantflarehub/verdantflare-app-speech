@@ -98,6 +98,13 @@ class TestSpeechOperatorForwardingT312(unittest.TestCase):
             ref = {"store_id": new_id(), "artifact_id": new_id(), "version_id": new_id()}
             pid = new_id()
             rev = new_id()
+            svc.peers.open.return_value = dict(project_id=pid, revision_id=rev,
+                                               manifest={"files": [{"content_ref": ref}]})
+            fixed = "vfa1_" + ref["version_id"]
+            svc.peers.profile = AsyncMock(return_value=(
+                {"engine": "indextts2", "model_manifest_sha256": "a" * 64,
+                 "reference": {"content_ref": ref, "sha256": digest(b"audio")}}, "c" * 64))
+            svc.peers.content = AsyncMock(return_value=(b"audio", {"mime": "audio/wav"}))
 
             # 1. indextts2 -> indextts2.synthesize
             res_idx = asyncio.run(
@@ -106,7 +113,7 @@ class TestSpeechOperatorForwardingT312(unittest.TestCase):
                     {
                         "project_id": pid,
                         "revision_id": rev,
-                        "voice_profile": ref,
+                        "voice_profile": fixed,
                         "idempotency_key": "take-idx-1",
                         "utterance_id": "U01",
                         "text": "今晚月色很好。",
@@ -115,6 +122,7 @@ class TestSpeechOperatorForwardingT312(unittest.TestCase):
                     p,
                 )
             )
+            self.assertEqual(_MockSpeechOperatorHandler.calls[0]["payload"]["params"]["arguments"]["voice_profile"], fixed)
             self.assertTrue(res_idx["deprecated_alias"])
             self.assertEqual(res_idx["canonical_tool"], "indextts2.synthesize")
             self.assertEqual(res_idx["operator_app_id"], "speech-indextts2")
@@ -122,13 +130,15 @@ class TestSpeechOperatorForwardingT312(unittest.TestCase):
             self.assertEqual(_MockSpeechOperatorHandler.calls[0]["headers"]["x-user-id"], p["subject_id"])
 
             # 2. cosyvoice3 -> cosyvoice3.synthesize
+            profile, sha = svc.peers.profile.return_value
+            svc.peers.profile.return_value = (profile | {"engine": "cosyvoice3", "model_manifest_sha256": "b" * 64}, sha)
             res_cosy = asyncio.run(
                 svc.call(
                     "speech.create",
                     {
                         "project_id": pid,
                         "revision_id": rev,
-                        "voice_profile": ref,
+                        "voice_profile": fixed,
                         "idempotency_key": "take-cosy-1",
                         "utterance_id": "U02",
                         "text": "おはようございます。",
@@ -143,6 +153,7 @@ class TestSpeechOperatorForwardingT312(unittest.TestCase):
             self.assertEqual(res_cosy["operator_app_id"], "speech-cosyvoice3")
 
             # 3. APP_STOPPED propagation via FastAPI /mcp JSON-RPC endpoint
+            svc.peers.profile.return_value = (profile, sha)
             _MockSpeechOperatorHandler.stopped = True
             token = "t" * 36
             app = applications(svc, token, start_worker=False)
@@ -169,7 +180,7 @@ class TestSpeechOperatorForwardingT312(unittest.TestCase):
                                 "arguments": {
                                     "project_id": pid,
                                     "revision_id": rev,
-                                    "voice_profile": ref,
+                                    "voice_profile": fixed,
                                     "idempotency_key": "take-idx-stop",
                                     "utterance_id": "U03",
                                     "text": "测试停止门禁。",

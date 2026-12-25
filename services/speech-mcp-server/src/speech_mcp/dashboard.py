@@ -441,6 +441,10 @@ class DashboardAPI:
         return await asyncio.to_thread(self.service.delete_task, task_id, p=p)
 
     async def update_content_rating(self, p, task_id, action, *, reason=None, actor_user_id=None):
+        row = await asyncio.to_thread(self.service.owned_task, p, task_id)
+        if not row:
+            raise Failure("task_not_found", 404)
+        await self.service.authorize_rating(p, row["project_id"])
         return await asyncio.to_thread(
             self.service.update_task_content_rating,
             task_id,

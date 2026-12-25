@@ -235,7 +235,7 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
         self.store = MemoryStore(self.row_gen)
         self.store.rows[self.row_nsfw["task_id"]] = self.row_nsfw
         self.peers = AsyncMock()
-        self.peers.open.return_value = {"head_revision_id": self.revision_id, "can_write": True}
+        self.peers.open.return_value = {"project_id": self.project_id, "head_revision_id": self.revision_id, "can_write": True}
         self.peers.runtime.json.return_value = {"ready": True, "model_manifest_sha256": "a" * 64}
         self.valid_wav = (
             b"RIFF\x2c\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00"
@@ -263,6 +263,37 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caps["content_rating"]["tool"], "speech.rate_content")
         self.assertFalse(caps["content_rating"]["mcp_clear_supported"])
 
+    async def test_rating_scope_and_quote_cannot_use_task_or_logical_ids(self):
+        fixed = "vfa1_" + self.ref_gen["version_id"]
+        args = dict(project_id=self.project_id, artifact_id=fixed, rating="nsfw", reason="test")
+        quote = {"tool": "speech.rate_content", "arguments": args}
+        self.assertEqual((await self.svc.call("speech.budget", quote, self.p))["status"], "free")
+        for patch in ({"task_id": self.row_gen["task_id"]}, {"content_ref": self.ref_gen},
+                      {"version_id": self.ref_gen["version_id"]}, {"artifact_id": self.ref_gen["artifact_id"]},
+                      {"artifact_id": "vfa1_" + self.ref_gen["artifact_id"]}, {"project_id": new_id()}):
+            with self.assertRaises(Failure):
+                await self.svc.call("speech.rate_content", args | patch, self.p)
+        for key in ("subject_id", "organization_id"):
+            with self.assertRaises(TaskNotFound):
+                await self.svc.call("speech.rate_content", args, self.p | {key: new_id()})
+        self.peers.open.return_value["can_write"] = False
+        with self.assertRaisesRegex(Failure, "permission_denied"):
+            await self.svc.call("speech.rate_content", args, self.p)
+        self.assertFalse(self.svc.is_row_nsfw(self.row_gen))
+        self.peers.open.return_value["can_write"] = True
+        output = self.row_gen["state"]["outputs"][1]
+        output["mime"] = "application/json"
+        with self.assertRaises(TaskNotFound):
+            await self.svc.call("speech.rate_content", args, self.p)
+        output["mime"] = "audio/wav"
+        reply = await self.svc.call("speech.rate_content", args, self.p)
+        self.assertEqual(reply["artifact_id"], fixed)
+        self.assertNotIn("version_id", reply)
+        self.assertNotIn("content_ref", reply)
+        self.assertTrue(self.svc.is_row_nsfw(self.row_gen))
+        self.assertEqual(self.ratings.get(self.ref_gen["artifact_id"])["rating"], "unrated")
+        self.peers.archive.assert_not_called()
+
     async def test_mcp_rate_content_hides_from_mcp_and_http_supports_local_switch_and_clear(self) -> None:
         # 1. Initially both tasks are visible in MCP speech.list
         initial_list = await self.svc.call("speech.list", {"project_id": self.project_id}, self.p)
@@ -272,7 +303,8 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
         rate_res = await self.svc.call(
             "speech.rate_content",
             {
-                "version_id": self.ref_nsfw["version_id"],
+                "artifact_id": "vfa1_" + self.ref_nsfw["version_id"],
+                "project_id": self.project_id,
                 "rating": "nsfw",
                 "reason": "explicit_adult_dialogue",
                 "rubric_version": "rubric v1.0",
@@ -286,7 +318,8 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
         downgrade_res = await self.svc.call(
             "speech.rate_content",
             {
-                "version_id": self.ref_nsfw["version_id"],
+                "artifact_id": "vfa1_" + self.ref_nsfw["version_id"],
+                "project_id": self.project_id,
                 "rating": "general",
                 "reason": "try downgrade",
                 "rubric_version": "rubric v1.0",
@@ -319,14 +352,14 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TaskNotFound):
             await self.svc.call(
                 "speech.rate_content",
-                {"version_id": new_id(), "rating": "general", "reason": "missing"},
+                {"artifact_id": "vfa1_" + new_id(), "project_id": self.project_id, "rating": "general", "reason": "missing"},
                 self.p,
             )
         with self.assertRaises(TaskNotFound):
             await self.svc.call(
                 "speech.rate_content",
                 {
-                    "version_id": self.ref_nsfw["version_id"],
+                    "artifact_id": "vfa1_" + self.ref_nsfw["version_id"],
                     "rating": "general",
                     "reason": "wrong project",
                     "project_id": new_id(),

@@ -75,25 +75,11 @@ class Store:
                 LIMIT 2""", (p["organization_id"], p["subject_id"], project_id, project_id,
                              version, fixed, version)).fetchall()
 
-    def find_by_version(self, version_id, project_id=None):
+    def owned_task(self, p, task_id):
         with self.connect() as c:
-            if project_id:
-                rows = c.execute(
-                    "SELECT * FROM speech_tasks WHERE project_id=%s ORDER BY created_at DESC LIMIT 500",
-                    (project_id,),
-                ).fetchall()
-            else:
-                rows = c.execute(
-                    "SELECT * FROM speech_tasks ORDER BY created_at DESC LIMIT 500"
-                ).fetchall()
-        for r in rows:
-            if r["task_id"] == version_id or r.get("artifact_id") == version_id:
-                return r
-            for out in (r.get("state") or {}).get("outputs") or []:
-                cref = out.get("content_ref") if isinstance(out, dict) else None
-                if isinstance(cref, dict) and version_id in (cref.get("version_id"), cref.get("artifact_id")):
-                    return r
-        return None
+            return c.execute("""SELECT * FROM speech_tasks WHERE task_id=%s
+                                 AND organization_id=%s AND subject_id=%s""",
+                             (task_id, p["organization_id"], p["subject_id"])).fetchone()
 
     def dashboard_rows(self, p, project_id=None):
         # Dashboard reads only. MCP recovery and all mutations retain their actor scope.

@@ -65,7 +65,10 @@ class SpeechT22LeaseAndTimingsTest(unittest.IsolatedAsyncioTestCase):
                 _ = Worker(svc)
 
         # Cold-start speech.create succeeds when scaled to 0 without touching runtime or K8s Leases
-        created = await svc.call("speech.create", req, p)
+        peers.open.return_value = dict(project_id=req["project_id"], revision_id=req["revision_id"],
+                                       manifest={"files": [{"content_ref": req["voice_profile"]}]})
+        fixed = req | {"voice_profile": "vfa1_" + req["voice_profile"]["version_id"]}
+        created = await svc.call("speech.create", fixed, p)
         self.assertEqual(created["status"], "pending")
         self.assertEqual(created["service_version"], __version__)
         rt_info = await svc.engine_runtime_info(p)
