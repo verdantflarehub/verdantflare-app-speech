@@ -203,6 +203,15 @@
       ],
       "additionalProperties": false
     },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "arguments"],
+      "properties": {
+        "tool": {"type": "string", "pattern": "^speech[.][a-z_]+$"},
+        "arguments": {"type": "object"}
+      }
+    },
     "create": {
       "description": "speech.create target input. Exactly one voice source; at most one emotion input.",
       "type": "object",

@@ -271,6 +271,74 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.peers.runtime.json.return_value = {"ready": True, "model_manifest_sha256": "a" * 64}
         self.svc = Service(self.store, self.peers, "a" * 64)
 
+    async def test_budget_no_submission_or_reference_read(self):
+        for engine in ("indextts2", "cosyvoice3"):
+            args = dict(self.req, engine=engine, text="第一句。\n第二句。")
+            del args["idempotency_key"]
+            result = await self.svc.call("speech.budget", {"tool": "speech.create", "arguments": args}, self.p)
+            self.assertEqual(result["status"], "unknown")
+            self.assertEqual(result["basis"]["segments"], 2)
+            self.assertEqual(result["items"], [{"source": engine, "amount": None, "unit": None}])
+            self.assertIsNone(result["points"])
+            self.assertNotIn("第一句", canonical(result))
+            self.assertNotIn(self.req["project_id"], canonical(result))
+            self.peers.open.assert_awaited_with(self.p, args["project_id"], args["revision_id"], write=True)
+        self.peers.profile.assert_not_awaited()
+        self.peers.content.assert_not_awaited()
+        self.peers.runtime.json.assert_not_awaited()
+        self.peers.open.side_effect = Failure("forbidden", 403)
+        with self.assertRaisesRegex(Failure, "forbidden"):
+            await self.svc.call("speech.budget", {"tool": "speech.create", "arguments": args}, self.p)
+
+    async def test_budget_rejects_legacy_and_invalid_requests(self):
+        for tool, args in [("speech.budget", {}), ("video.create", {}), ("speech.create", {}),
+                           ("speech.create", dict(self.req, language="en-US", engine="indextts2"))]:
+            with self.assertRaises(Failure):
+                await self.svc.call("speech.budget", {"tool": tool, "arguments": args}, self.p)
+        for field in ("budget_limit", "budget_unit", "price_ceiling", "points"):
+            with self.assertRaisesRegex(Failure, "unsupported_parameter") as caught:
+                await self.svc.call("speech.create", {**self.req, field: "0"}, self.p)
+            self.assertEqual(caught.exception.field, field)
+        self.peers.open.assert_not_awaited()
+
+    async def test_budget_discovery_and_scope(self):
+        app = applications(self.svc, "m" * 32, start_worker=False)
+        headers = {"Authorization": "Bearer " + "m" * 32, "X-Organization-Id": self.p["organization_id"],
+                   "X-User-Id": self.p["subject_id"], "X-Request-Id": self.p["request_id"]}
+        body = {"jsonrpc": "2.0", "id": self.p["request_id"], "method": "tools/list"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://test") as c:
+            tools = (await c.post("/mcp", json=body, headers=headers)).json()["result"]["tools"]
+            self.assertIn("speech.budget", {t["name"] for t in tools})
+            values = {"project_id": self.req["project_id"], "limit": 1}
+            body.update(method="tools/call", params={"name": "speech.budget", "arguments": {
+                "tool": "speech.list", "arguments": values}})
+            self.assertEqual((await c.post("/mcp", json=body)).status_code, 401)
+            wrong = headers | {"X-Project-Id": new_id()}
+            self.assertEqual((await c.post("/mcp", json=body, headers=wrong)).status_code, 400)
+            self.peers.open.assert_not_awaited()
+            response = await c.post("/mcp", json=body, headers=headers)
+            quote = response.json()["result"]["structuredContent"]
+            self.assertEqual((quote["status"], quote["items"]), ("free", []))
+            self.peers.open.assert_awaited_once_with(self.p, values["project_id"], None, write=False)
+
+    async def test_budget_metadata_operations_do_not_mutate_task(self):
+        original = copy.deepcopy(self.row)
+        pid = self.req["project_id"]
+        task = {"project_id": pid, "task_id": self.row["task_id"]}
+        for action, values in [
+            ("voices", {"project_id": pid, "revision_id": self.req["revision_id"]}),
+            ("capabilities", {}), ("result", task), ("status", task),
+            ("rate_content", dict(task, rating="general")),
+        ]:
+            result = await self.svc.call("speech.budget", {"tool": "speech." + action, "arguments": values}, self.p)
+            self.assertEqual(result["status"], "free")
+        self.assertEqual(original, self.row)
+        self.assertEqual(self.store.saves, 0)
+        self.peers.runtime.json.assert_not_awaited()
+        with self.assertRaisesRegex(Failure, "task_not_found"):
+            await self.svc.call("speech.budget", {"tool": "speech.result", "arguments": task},
+                                dict(self.p, subject_id=new_id()))
+
     async def test_capabilities_returns_engines_declaration(self):
         res = await self.svc.call("speech.capabilities", {}, self.p)
         validate("capabilities_result", res)

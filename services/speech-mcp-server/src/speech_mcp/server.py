@@ -410,8 +410,9 @@ def applications(service, mcp_token, registry=None, start_worker=True):
                 raise Failure("invalid_rpc")
             args = params["arguments"]
             project_headers = request.headers.getlist("x-project-id")
-            if ((args.get("project_id") and project_headers != [args["project_id"]]) or
-                    (not args.get("project_id") and project_headers)):
+            nested = args.get("arguments") if params["name"] == "speech.budget" else None
+            project = nested.get("project_id") if isinstance(nested, dict) else args.get("project_id")
+            if (project_headers and project_headers != [project]) or (project and not project_headers and nested is None):
                 raise Failure("project_scope_mismatch", 400)
             try:
                 data = await service.call(params["name"], args, p)
@@ -421,6 +422,8 @@ def applications(service, mcp_token, registry=None, start_worker=True):
                 result = {"isError": True, "structuredContent": data, "content": [{"type": "text", "text": canonical(data)}]}
             except Failure as error:
                 data = {"error": {"code": error.code, "retryable": error.retry}}
+                if getattr(error, "field", None):
+                    data["error"]["field"] = error.field
                 if getattr(error, "deprecated_alias", False):
                     data["deprecated_alias"] = True
                     data["canonical_tool"] = getattr(error, "canonical_tool", "")

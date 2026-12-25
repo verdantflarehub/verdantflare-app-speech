@@ -4,17 +4,20 @@ from pathlib import Path
 import re
 import tempfile
 import uuid
+from datetime import datetime, timezone
 
 from . import __version__
 from .content_rating import ContentRatingStore
 from .domain import (
     COSYVOICE3_ADAPTER,
     DEFAULT_ADAPTER,
+    DESCRIPTIONS,
     Failure,
     TaskNotFound,
     build_text_record,
     compute_input_digest,
     digest,
+    normalize_text,
     public,
     validate,
 )
@@ -506,11 +509,63 @@ class Service:
             items.append(await self.engine_runtime_info(p, "cosyvoice3"))
         return items
 
+    async def budget(self, args, p):
+        tool = args["tool"]
+        action = tool.removeprefix("speech.")
+        if action == "budget" or action not in DESCRIPTIONS:
+            raise Failure("tool_not_found", 404)
+        values = args["arguments"]
+        validate(action, values, quote=True)
+        pid = values.get("project_id")
+        if action == "rate_content":
+            ref = values.get("content_ref", {})
+            target = values.get("version_id") or ref.get("version_id") or ref.get("artifact_id") or values.get("task_id")
+            if not target:
+                raise Failure("invalid_arguments")
+            row = await asyncio.to_thread(self.find_row_by_version, target, p=p, project_id=pid)
+            if not row:
+                raise Failure("not_found", 404)
+            pid = row["project_id"]
+        if pid:
+            await self.peers.open(p, pid, values.get("revision_id"), write=action == "create")
+        if action in ("status", "result"):
+            if "idempotency_key" in values:
+                row = await asyncio.to_thread(self.store.by_key, p, pid, values["idempotency_key"])
+            else:
+                row = await asyncio.to_thread(self.store.get, p, pid, values["task_id"])
+            if not row:
+                raise Failure("task_not_found", 404)
+        basis = {"count": 1}
+        items = []
+        reason = None
+        if action == "create":
+            engine = values.get("engine") or "indextts2"
+            text = normalize_text(values["text"])
+            basis.update(engine=engine, language=values["language"], characters=len(text),
+                         segments=len(text.splitlines()), candidates=1,
+                         voice_source="world_voice" if "world_voice" in values else "voice_profile")
+            # Self-hosting does not establish a zero price. Never open the voice
+            # asset, reserve the GPU or run the worker to estimate duration.
+            items.append({"source": engine, "unit": None, "amount": None})
+            reason = "speech_tariff_unavailable"
+        return {"tool": tool, "estimated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "basis": basis, "status": "unknown" if items else "free",
+                "items": items, "reason": reason, "points": None}
+
     async def call(self, name, args, p):
         action = name.removeprefix("speech.")
-        if action not in ("capabilities", "voices", "create", "status", "result", "list", "rate_content") or name != "speech." + action:
+        if action not in DESCRIPTIONS or name != "speech." + action:
             raise Failure("tool_not_found", 404)
+        if isinstance(args, dict):
+            for field in ("budget_limit", "budget_unit", "price_ceiling", "total_budget", "budget_per_call", "points", "platform_points"):
+                if field in args or (action == "budget" and isinstance(args.get("arguments"), dict)
+                                     and field in args["arguments"]):
+                    error = Failure("unsupported_parameter", 422)
+                    error.field = field
+                    raise error
         validate(action, args)
+        if action == "budget":
+            return await self.budget(args, p)
         if action == "capabilities":
             rts = await self.all_engines_runtime_info(p)
             return validate(

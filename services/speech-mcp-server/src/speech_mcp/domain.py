@@ -57,12 +57,16 @@ def strict_json(data):
         raise Failure("invalid_json") from None
 
 
-def validate(kind, value):
-    if kind == "rate_content":
+def validate(kind, value, *, quote=False):
+    if kind == "rate_content" and not quote:
         if not isinstance(value, dict):
             raise Failure("invalid_arguments")
         return value
     schema = {"$ref": "#/$defs/" + kind, "$defs": CONTRACT["$defs"]}
+    if quote and kind == "create":
+        spec = CONTRACT["$defs"][kind]
+        schema = {**spec, "$defs": CONTRACT["$defs"],
+                  "required": [key for key in spec["required"] if key != "idempotency_key"]}
     if not Draft202012Validator(schema).is_valid(value):
         raise Failure("invalid_arguments")
     if kind == "create":
@@ -251,6 +255,7 @@ def scope(p, project_id):
 
 
 DESCRIPTIONS = {
+    "budget": "Estimate one speech operation without submitting it. Use tool and arguments. Missing pricing is reported as unknown.",
     "capabilities": "Discover registered self-hosted speech engines and their per-engine capabilities.",
     "voices": "List World reference-voice assets and project candidate voice profiles in a readable project revision.",
     "create": "Generate one speech dialogue or narration take (Chinese Mandarin, Cantonese, Japanese, Korean, or English) using a pinned World reference voice or project voice profile.",
