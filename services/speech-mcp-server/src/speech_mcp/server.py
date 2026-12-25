@@ -26,6 +26,7 @@ from .content_rating import ContentRatingError, include_nsfw_from_headers
 from .dashboard import DashboardAPI
 from .dashboard_assets import build_bundle, get_asset
 from .domain import (
+    digest,
     SPEECH_TOOLS_SCHEMA,
     TOOLS,
      UUID7,
@@ -265,39 +266,28 @@ def applications(service, mcp_token, registry=None, start_worker=True):
     @mcp.get("/speech/artifacts/{artifact_id}/content")
     async def artifact_content(artifact_id: str, request: Request):
         include_nsfw = include_nsfw_from_headers(request.headers)
-        p = try_principal(request)
-        row = await asyncio.to_thread(service.find_row_by_version, artifact_id, p=p)
-        if row is None and p is not None:
-            row = await asyncio.to_thread(service.find_row_by_version, artifact_id, p=None)
-        store = service.active_ratings()
-        if not include_nsfw:
-            if store.is_nsfw(artifact_id, task_id=row["task_id"] if row else None) or (row and service.is_row_nsfw(row)):
-                return JSONResponse({"code": "NOT_FOUND", "error": "artifact_not_found"}, status_code=404)
-        if row is None:
+        p = request_principal(request)
+        projects = request.headers.getlist("x-project-id")
+        if len(projects) > 1 or (projects and not UUID7.fullmatch(projects[0])):
+            raise Failure("invalid_project", 400)
+        match = await asyncio.to_thread(service.resolve_output, p, artifact_id, projects[0] if projects else None)
+        if not match:
             return JSONResponse({"code": "NOT_FOUND", "error": "artifact_not_found"}, status_code=404)
-        outputs = (row.get("state") or {}).get("outputs") or []
-        matched_entry = None
-        for entry in outputs:
-            if not isinstance(entry, dict):
-                continue
-            cref = entry.get("content_ref")
-            if isinstance(cref, dict) and artifact_id in (cref.get("version_id"), cref.get("artifact_id")):
-                matched_entry = entry
-                break
-            if artifact_id in (entry.get("version_id"), entry.get("artifact_id")):
-                matched_entry = entry
-                break
-        if not matched_entry or not matched_entry.get("content_ref"):
+        row, matched_entry = match
+        if not include_nsfw and service.is_row_nsfw(row):
             return JSONResponse({"code": "NOT_FOUND", "error": "artifact_not_found"}, status_code=404)
         reader = getattr(service.peers, "task_output_content", None)
         if not reader:
             logging.getLogger(__name__).error("task_output_content not configured on service.peers for artifact %s", artifact_id)
             return JSONResponse({"code": "UPSTREAM_ERROR", "error": "artifact_read_failed"}, status_code=502)
         try:
-            eff_p = p or row.get("principal")
-            res = await reader(eff_p, matched_entry["content_ref"], row["project_id"], 16 << 20)
+            await service.peers.open(p, row["project_id"], write=False)
+            res = await reader(p, matched_entry["content_ref"], row["project_id"], 16 << 20)
             if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], (bytes, bytearray)):
-                return Response(content=bytes(res[0]), media_type=matched_entry.get("mime", "audio/wav"))
+                if (len(res[0]) != matched_entry["size"] or digest(res[0]) != matched_entry["sha256"]
+                        or res[1].get("mime") != matched_entry["mime"]):
+                    raise Failure("reference_integrity_failed", 502)
+                return Response(content=bytes(res[0]), media_type=matched_entry["mime"])
             logging.getLogger(__name__).warning("invalid task_output_content payload for artifact %s", artifact_id)
             return JSONResponse({"code": "UPSTREAM_ERROR", "error": "artifact_read_failed"}, status_code=502)
         except Failure as exc:

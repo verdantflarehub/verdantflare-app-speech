@@ -18,6 +18,8 @@ from .domain import (
     compute_input_digest,
     digest,
     normalize_text,
+    UUID7,
+    output_receipt,
     public,
     validate,
 )
@@ -150,6 +152,25 @@ class Service:
                 pvid = vid
                 break
         return store.ui_fields(pvid, task_id=tid, can_write=can_write)
+
+    def resolve_output(self, p, identifier, project_id=None):
+        fixed = identifier.startswith("vfa1_")
+        version = identifier.removeprefix("vfa1_")
+        if not p or not UUID7.fullmatch(version):
+            return None
+        rows = self.store.output_candidates(p, version, fixed=fixed, project_id=project_id)
+        matches = []
+        for row in rows:
+            for entry in row["state"]["outputs"]:
+                ref = entry.get("content_ref") if isinstance(entry, dict) else None
+                if not isinstance(ref, dict):
+                    continue
+                if version == ref.get("version_id") or (not fixed and version == ref.get("artifact_id")):
+                    matches.append((row, entry))
+        if len(matches) != 1:
+            return None
+        output_receipt(matches[0][1])
+        return matches[0]
 
     def find_row_by_version(self, version_id: str, *, p=None, project_id: str | None = None):
         vid = (version_id or "").strip()

@@ -90,6 +90,9 @@ class MemoryStore:
     def dashboard_rows(self, p, project_id=None):
         return [r for r in self.rows.values() if r["principal"]["organization_id"] == p["organization_id"]
                 and (not project_id or r["project_id"] == project_id)]
+    def output_candidates(self, p, version, *, fixed, project_id=None):
+        return [r for r in self.list_for_principal(p, project_id) if r["status"] == "succeeded"]
+
     def list_for_principal(self, p, project_id=None):
         out = [
             copy.deepcopy(r)

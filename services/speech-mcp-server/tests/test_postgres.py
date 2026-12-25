@@ -17,6 +17,52 @@ from speech_mcp.domain import Failure, new_id
 
 @unittest.skipUnless(psycopg is not None and os.environ.get("SPEECH_TEST_DATABASE_URL"), "5090 database required")
 class PostgresTests(unittest.TestCase):
+    def test_historical_fixed_output_ignores_list_window_and_rejects_ambiguous_alias(self):
+        from speech_mcp.service import Service
+        from unittest.mock import Mock
+        dsn = os.environ["SPEECH_TEST_DATABASE_URL"]
+        schema = "speech_test_" + new_id().replace("-", "")
+        with psycopg.connect(dsn) as c:
+            c.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(psycopg.sql.Identifier(schema)))
+        class IsolatedStore(Store):
+            def connect(self):
+                c = super().connect()
+                c.execute(psycopg.sql.SQL("SET search_path TO {}").format(psycopg.sql.Identifier(schema)))
+                return c
+        try:
+            store = IsolatedStore(dsn)
+            store.migrate()
+            principal = {k: new_id() for k in ("organization_id", "subject_id", "request_id")}
+            service = Service(store, Mock(), "a" * 64, ratings=Mock())
+            project = new_id()
+            ref = {k: new_id() for k in ("store_id", "artifact_id", "version_id")}
+            entry = dict(name="original.wav", mime="audio/wav", size=4, sha256="a" * 64, content_ref=ref)
+            first = store.create(principal, dict(project_id=project, idempotency_key="first"), {"outputs": [entry]})
+            with store.connect() as c:
+                c.execute("UPDATE speech_tasks SET status='succeeded'")
+                c.execute("""INSERT INTO speech_tasks(task_id, organization_id, subject_id, project_id, scope,
+                             idem, input_hash, request, principal, state)
+                             SELECT 'later-' || i, organization_id, subject_id, project_id, scope,
+                             'later-' || i, input_hash, request, principal, '{}'::jsonb
+                             FROM speech_tasks CROSS JOIN generate_series(1,501) AS i""")
+            self.assertNotIn(first["task_id"], [r["task_id"] for r in store.list_for_principal(principal)])
+            fixed = "vfa1_" + ref["version_id"]
+            for key in (fixed, ref["version_id"], ref["artifact_id"]):
+                self.assertEqual(service.resolve_output(principal, key)[1], entry)
+            self.assertIsNone(service.resolve_output(principal, fixed, new_id()))
+            self.assertIsNone(service.resolve_output(None, fixed))
+            for key in ("organization_id", "subject_id"):
+                self.assertIsNone(service.resolve_output(principal | {key: new_id()}, fixed))
+            other = entry | {"content_ref": ref | {"version_id": new_id()}}
+            second = store.create(principal, dict(project_id=project, idempotency_key="second"), {"outputs": [other]})
+            with store.connect() as c:
+                c.execute("UPDATE speech_tasks SET status='succeeded' WHERE task_id=%s", (second["task_id"],))
+            self.assertIsNone(service.resolve_output(principal, ref["artifact_id"]))
+            self.assertEqual(service.resolve_output(principal, fixed, project)[1], entry)
+        finally:
+            with psycopg.connect(dsn) as c:
+                c.execute(psycopg.sql.SQL("DROP SCHEMA {} CASCADE").format(psycopg.sql.Identifier(schema)))
+
     def test_result_recovery_precedes_new_gpu_admission(self):
         dsn = os.environ["SPEECH_TEST_DATABASE_URL"]
         schema = "speech_test_" + new_id().replace("-", "")

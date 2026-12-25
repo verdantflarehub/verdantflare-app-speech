@@ -270,6 +270,18 @@ TOOLS = [{"name": "speech." + k, "description": v,
 SPEECH_TOOLS_SCHEMA = TOOLS
 
 
+def output_receipt(entry):
+    ref = entry.get("content_ref") if isinstance(entry, dict) else None
+    if not isinstance(ref, dict):
+        raise Failure("invalid_output_receipt", 502)
+    validate("content_ref", ref)
+    if (not isinstance(entry.get("sha256"), str) or not HASH.fullmatch(entry["sha256"])
+            or type(entry.get("size")) is not int or entry["size"] <= 0):
+        raise Failure("invalid_output_receipt", 502)
+    return {k: entry[k] for k in ("name", "sha256", "size", "mime")} | {
+        "artifact_id": "vfa1_" + ref["version_id"]}
+
+
 def public(row, *, filter_nsfw_outputs=None):
     state = row["state"]
     out = {k: row[k] for k in ("task_id", "project_id", "status", "phase")}
@@ -309,7 +321,7 @@ def public(row, *, filter_nsfw_outputs=None):
                     continue
                 filtered_outputs.append(entry)
             outputs = filtered_outputs
-        out["outputs"] = outputs
+        out["outputs"] = [output_receipt(entry) for entry in outputs]
         out["model_manifest_sha256"] = state["profile"]["model_manifest_sha256"]
     return out
 

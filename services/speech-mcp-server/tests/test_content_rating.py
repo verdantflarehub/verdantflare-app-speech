@@ -243,6 +243,8 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
             b"\x00\x00\x01\x00\xff\xff\x00\x00"
         )
         self.peers.task_output_content.return_value = (self.valid_wav, {"mime": "audio/wav"})
+        for row in (self.row_gen, self.row_nsfw):
+            row["state"]["outputs"][1].update(size=len(self.valid_wav), sha256=digest(self.valid_wav))
         self.svc = Service(self.store, self.peers, "a" * 64, ratings=self.ratings)
         self.token = "s" * 32
         self.app = applications(self.svc, self.token, start_worker=False)
@@ -389,6 +391,8 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp_stats_inc.status_code, 200)
             self.assertEqual(resp_stats_inc.json()["total"], 2)
 
+            hidden = await client.get(f"/artifacts/vfa1_{self.ref_nsfw['version_id']}/content", headers=headers)
+            self.assertEqual(hidden.status_code, 404)
             # HTTP /artifacts/{id}/content with X-VF-Include-NSFW: 1 returns 200
             resp_art_shown = await client.get(
                 f"/artifacts/{self.ref_nsfw['version_id']}/content",
@@ -556,6 +560,19 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(del2.status_code, 200)
             self.assertEqual(del2.json(), {"status": "deleted", "task_id": tid2})
 
+    def test_public_output_receipts_preserve_review_and_internal_references(self):
+        from speech_mcp.domain import public
+        row = self.row_gen
+        before = copy.deepcopy(row)
+        result = public(row)
+        self.assertEqual(result["listening_review"], "pending")
+        self.assertEqual([item["name"] for item in result["outputs"]], ["original.wav", "editing.wav"])
+        for item, entry in zip(result["outputs"], row["state"]["outputs"], strict=True):
+            self.assertEqual(item, {k: entry[k] for k in ("name", "sha256", "size", "mime")} |
+                             {"artifact_id": "vfa1_" + entry["content_ref"]["version_id"]})
+        self.assertEqual(row, before)
+        self.peers.archive.assert_not_called()
+
     async def test_artifact_content_returns_real_wav_or_explicit_http_errors(self) -> None:
         auth_headers = {"Authorization": f"Bearer {self.token}"}
         forged_headers = {
@@ -580,11 +597,31 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await client.get(unauth_path)).status_code, 401, unauth_path)
                 self.assertEqual((await client.get(unauth_path, headers=forged_headers)).status_code, 401, unauth_path)
 
-            # 1. Valid artifact with Bearer token returns 200 and full WAV bytes
+            path = f"/artifacts/{self.ref_gen['version_id']}/content"
+            self.assertEqual((await client.get(path, headers=auth_headers)).status_code, 403)
+            auth_headers.update({k: v for k, v in forged_headers.items() if k != "X-VF-Include-NSFW"})
+            for header in ("X-User-Id", "X-Organization-Id", "X-Project-Id"):
+                self.assertEqual((await client.get(path, headers=auth_headers | {header: new_id()})).status_code, 404)
+            self.peers.task_output_content.assert_not_called()
+            for key in ["vfa1_" + self.ref_gen["version_id"], self.ref_gen["artifact_id"]]:
+                resp = await client.get(f"/artifacts/{key}/content", headers=auth_headers)
+                self.assertEqual(resp.content, self.valid_wav)
+            self.peers.archive.assert_not_called()
+            # 1. Valid artifact with authenticated principal returns full WAV bytes
             ok_resp = await client.get(f"/artifacts/{self.ref_gen['version_id']}/content", headers=auth_headers)
             self.assertEqual(ok_resp.status_code, 200)
             self.assertEqual(ok_resp.content, self.valid_wav)
             self.assertEqual(ok_resp.headers["content-type"], "audio/wav")
+
+            fixed_path = f"/speech/artifacts/vfa1_{self.ref_gen['version_id']}/content"
+            self.peers.open.side_effect = Failure("permission_denied", 403)
+            before = self.peers.task_output_content.call_count
+            self.assertEqual((await client.get(fixed_path, headers=auth_headers)).status_code, 403)
+            self.assertEqual(self.peers.task_output_content.call_count, before)
+            self.peers.open.side_effect = None
+            self.peers.task_output_content.return_value = (b"wrong", {"mime": "audio/wav"})
+            self.assertEqual((await client.get(fixed_path, headers=auth_headers)).status_code, 502)
+            self.peers.task_output_content.return_value = (self.valid_wav, {"mime": "audio/wav"})
 
             # 2. Unknown artifact returns 404
             missing_resp = await client.get(f"/artifacts/{new_id()}/content", headers=auth_headers)

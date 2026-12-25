@@ -62,6 +62,19 @@ class Store:
             raise TaskNotFound("task_not_found", 404)
         return row
 
+    def output_candidates(self, p, version, *, fixed, project_id=None):
+        # Bound returned rows only after matching across all historical outputs.
+        with self.connect() as c:
+            return c.execute("""
+                SELECT * FROM speech_tasks
+                WHERE organization_id=%s AND subject_id=%s AND status='succeeded'
+                  AND (%s::text IS NULL OR project_id=%s)
+                  AND EXISTS (SELECT 1 FROM jsonb_array_elements(state->'outputs') AS item
+                              WHERE item->'content_ref'->>'version_id'=%s
+                                 OR (NOT %s AND item->'content_ref'->>'artifact_id'=%s))
+                LIMIT 2""", (p["organization_id"], p["subject_id"], project_id, project_id,
+                             version, fixed, version)).fetchall()
+
     def find_by_version(self, version_id, project_id=None):
         with self.connect() as c:
             if project_id:
