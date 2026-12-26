@@ -1,4 +1,6 @@
 import copy
+import json
+from pathlib import Path
 from datetime import datetime, timezone
 import unittest
 from unittest.mock import AsyncMock
@@ -289,6 +291,27 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.peers.content.return_value = (b"audio", {"mime": "audio/wav"})
         self.peers.runtime.json.return_value = {"ready": True, "model_manifest_sha256": "a" * 64}
         self.svc = Service(self.store, self.peers, "a" * 64)
+
+    async def test_operator_budget_cases(self):
+        cases = json.loads(Path(__file__).with_name("operator_budget_cases.json").read_text(encoding="utf8"))
+        for engine in ("indextts2", "cosyvoice3"):
+            for case in cases:
+                args = dict(fixed_request(self.req), engine=engine, text=case["text"])
+                del args["idempotency_key"]
+                result = await self.svc.call("speech.budget", {"tool": "speech.create", "arguments": args}, self.p)
+                self.assertEqual(result["basis"], dict(count=1, engine=engine, language="zh-CN",
+                                 characters=case["characters"], segments=case["segments"],
+                                 candidates=1, voice_source="voice_profile"))
+                self.assertEqual(result["reason"], "speech_tariff_unavailable")
+        self.peers.profile.assert_not_awaited()
+        self.peers.content.assert_not_awaited()
+        self.peers.runtime.json.assert_not_awaited()
+        self.assertIsNone(self.store.prior)
+        for patch in ({"text": "a\x1c\x1fb"}, {"text": "甲" * 501}, {"shot_window_seconds": 181},
+                      {"emotion_text": " "}, {"emotion_vector": [0.5, 0.4] + [0] * 6}):
+            args = dict(fixed_request(self.req), engine="indextts2", **patch)
+            with self.assertRaises(Failure):
+                await self.svc.call("speech.budget", {"tool": "speech.create", "arguments": args}, self.p)
 
     async def test_budget_no_submission_or_reference_read(self):
         for engine in ("indextts2", "cosyvoice3"):

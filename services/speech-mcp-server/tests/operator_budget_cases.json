@@ -1,0 +1,27 @@
+[
+  {
+    "text": "  甲\t 乙\r\n   \r\n丙🙂  ",
+    "characters": 6,
+    "segments": 2
+  },
+  {
+    "text": "甲\r乙\n丙",
+    "characters": 5,
+    "segments": 3
+  },
+  {
+    "text": " A　　B C ",
+    "characters": 5,
+    "segments": 1
+  },
+  {
+    "text": "é😀",
+    "characters": 3,
+    "segments": 1
+  },
+  {
+    "text": "甲 乙",
+    "characters": 3,
+    "segments": 1
+  }
+]

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 func writeBudgetResult(w http.ResponseWriter, status int, id any, body map[string]any, failed bool) {
@@ -79,6 +80,23 @@ func validValue(value any, schema map[string]any) bool {
 	return false
 }
 
+// Match speech_mcp.domain.normalize_text after validating speech.create text.
+func speechTextSize(text string) (characters, segments int) {
+	text = strings.ReplaceAll(text, "\r", "\n")
+	for _, line := range strings.Split(text, "\n") {
+		words := strings.Fields(line)
+		if len(words) == 0 {
+			continue
+		}
+		if segments > 0 {
+			characters++ // newline between nonempty lines
+		}
+		segments++
+		characters += utf8.RuneCountInString(strings.Join(words, " "))
+	}
+	return
+}
+
 func (s *Server) quote(w http.ResponseWriter, r *http.Request, id any, env map[string]any) {
 	spec := s.Spec.Tool
 	if env["tool"] != spec.Name {
@@ -129,16 +147,57 @@ func (s *Server) quote(w http.ResponseWriter, r *http.Request, id any, env map[s
 		invalid("arguments")
 		return
 	}
-	text := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(args["text"].(string), "\r\n", "\n"), "\r", "\n"))
-	basis["characters"] = len([]rune(text))
-	basis["segments"] = strings.Count(text, "\n") + 1
+	text := args["text"].(string)
+	if utf8.RuneCountInString(text) > 500 || strings.IndexFunc(text, func(r rune) bool {
+		return r < 32 && r != '\n' && r != '\t' && r != '\r'
+	}) >= 0 {
+		invalid("arguments.text")
+		return
+	}
+	modes := 0
+	for _, key := range []string{"emotion_text", "emotion_vector", "emotion_reference"} {
+		if _, ok := args[key]; ok {
+			modes++
+		}
+	}
+	if modes > 1 {
+		invalid("arguments")
+		return
+	}
+	if emotion, ok := args["emotion_text"].(string); ok && (strings.TrimSpace(emotion) == "" || utf8.RuneCountInString(emotion) > 200) {
+		invalid("arguments.emotion_text")
+		return
+	}
+	if vector, ok := args["emotion_vector"].([]any); ok {
+		sum := 0.0
+		for _, item := range vector {
+			n := item.(float64) // validated by validSpeechInputs
+			sum += n
+			if n < 0 || n > 0.8 || sum > 0.800000001 {
+				invalid("arguments.emotion_vector")
+				return
+			}
+		}
+	}
+	characters, segments := speechTextSize(text)
+	if segments == 0 {
+		invalid("arguments.text")
+		return
+	}
+	basis["characters"] = characters
+	basis["segments"] = segments
+	for _, key := range []string{"voice_profile", "world_voice"} {
+		if _, ok := args[key]; ok {
+			basis["voice_source"] = key
+		}
+	}
 	basis["engine"] = source
 	basis["candidates"] = 1
 	if lang, ok := args["language"]; ok {
 		basis["language"] = lang
 	}
 	if seconds, ok := args["shot_window_seconds"].(float64); ok {
-		if seconds <= 0 {
+		if seconds <= 0 || seconds > 180 {
 			invalid("arguments.shot_window_seconds")
 			return
 		}
@@ -146,5 +205,5 @@ func (s *Server) quote(w http.ResponseWriter, r *http.Request, id any, env map[s
 	}
 
 	writeBudgetResult(w, 200, id, map[string]any{"tool": spec.Name, "estimated_at": time.Now().UTC().Format(time.RFC3339Nano), "basis": basis,
-		"status": "unknown", "items": []map[string]any{{"source": source, "unit": unit, "amount": nil}}, "reason": "rate_unknown", "points": nil}, false)
+		"status": "unknown", "items": []map[string]any{{"source": source, "unit": unit, "amount": nil}}, "reason": "speech_tariff_unavailable", "points": nil}, false)
 }
