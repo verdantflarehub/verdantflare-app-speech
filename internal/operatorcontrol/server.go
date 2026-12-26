@@ -191,7 +191,7 @@ func validSpeechInputs(args map[string]any, tool string) bool {
 func IndexTTS2Spec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "speech-indextts2",
-		AppVersion:  "0.1.3",
+		AppVersion:  "0.2.6",
 		DisplayName: "IndexTTS2",
 		Subtitle:    "情感可控零样本中文台词合成算子应用，支持参考干声与合成结果双轨试听。",
 		GPUCount:    1,
@@ -233,7 +233,7 @@ func IndexTTS2Spec() OperatorSpec {
 func CosyVoice3Spec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "speech-cosyvoice3",
-		AppVersion:  "0.1.3",
+		AppVersion:  "0.2.6",
 		DisplayName: "Fun-CosyVoice3-0.5B",
 		Subtitle:    "多语种（普通话／粤语／日语／韩语／英语）零样本语音合成算子应用。",
 		GPUCount:    1,
