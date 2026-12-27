@@ -73,7 +73,8 @@ const state = {
   modelsData: null,
   mcpData: null,
   detail: null,
-  detailAudioCache: {},
+  preview: null,
+  detailEpoch: 0,
   currentAudioKind: "editing",
   emoInspectMode: null,
   savedScrollY: 0,
@@ -119,7 +120,7 @@ async function apiRequest(method, path, body = undefined) {
     }
     return res.data;
   }
-  const opts = { method, headers: { Accept: "application/json" } };
+  const opts = { method, cache: "no-store", headers: { Accept: "application/json" } };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
@@ -607,26 +608,93 @@ function lexMarks(sentText, hits) {
   return out;
 }
 
-async function loadAudioForDetail(taskId, kind) {
-  const key = `${taskId}:${kind}`;
-  if (state.detailAudioCache[key]) {
-    const audioEl = $("#detailAudioPlayer");
-    if (audioEl && audioEl.src !== state.detailAudioCache[key]) {
-      audioEl.src = state.detailAudioCache[key];
-    }
-    return;
+function audioReceipt(detail, kind) {
+  const task = detail?.task, summary = detail?.summary;
+  if (!task?.task_id || !task.project_id || task.status !== "succeeded" ||
+      summary?.status !== "succeeded" || summary.task_id !== task.task_id ||
+      task.project_id !== summary.project_id || detail.task_id !== task.task_id ||
+      !["original", "editing"].includes(kind) || !Array.isArray(task.outputs)) return null;
+  const slots = task.outputs.filter(x => x?.name === kind + ".wav");
+  const slot = slots[0];
+  if (slots.length !== 1 || slot.mime !== "audio/wav" ||
+      !/^vfa1_[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(slot.artifact_id) ||
+      !Number.isSafeInteger(slot.size) || slot.size <= 0 || slot.size > (16 << 20) ||
+      !/^[a-f0-9]{64}$/.test(slot.sha256)) return null;
+  const key = JSON.stringify([task.project_id, task.task_id, kind, slot.artifact_id, slot.size, slot.sha256]);
+  return { key, taskId: task.task_id, kind, slot };
+}
+
+function clearPreview() {
+  state.preview = null;
+  const player = $("#detailAudioPlayer");
+  if (player?.hasAttribute("src")) {
+    player.pause();
+    player.removeAttribute("src");
+    player.load();
   }
+}
+
+function suspendDetail() {
+  state.hidden = true;
+  state.detailEpoch++;
+  clearPreview();
+}
+
+function currentPreview(preview) {
+  return state.preview === preview && !state.hidden && !state.disposed &&
+    state.routePath === "/tasks/" + preview.taskId &&
+    audioReceipt(state.detail, state.currentAudioKind)?.key === preview.key;
+}
+
+async function loadAudioForDetail(receipt) {
+  const preview = state.preview = { ...receipt };
+  const { taskId, kind, slot } = receipt;
   try {
     const res = await apiRequest("GET", `/api/tasks/${taskId}/audio/${kind}`);
-    if (res && res.data_url) {
-      state.detailAudioCache[key] = res.data_url;
-      const audioEl = $("#detailAudioPlayer");
-      if (audioEl && state.detail?.summary?.task_id === taskId && state.currentAudioKind === kind) {
-        audioEl.src = res.data_url;
-      }
+    if (!currentPreview(preview)) return;
+    const prefix = "data:audio/wav;base64,";
+    if (res?.task_id !== taskId || res.kind !== kind || res.filename !== slot.name ||
+        res.mime !== slot.mime || res.size !== slot.size || res.sha256 !== slot.sha256 ||
+        !res.data_url?.startsWith(prefix) || res.data_url.length !== prefix.length + Math.ceil(slot.size / 3) * 4) {
+      return clearPreview();
     }
+    const raw = atob(res.data_url.slice(prefix.length));
+    if (raw.length !== slot.size) return clearPreview();
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    if (!currentPreview(preview)) return;
+    const hex = Array.from(new Uint8Array(digest), x => x.toString(16).padStart(2, "0")).join("");
+    if (hex !== slot.sha256) return clearPreview();
+    preview.url = res.data_url;
+    $("#detailAudioPlayer").src = preview.url;
   } catch {
-    // Non-fatal if audio is still archiving or unavailable in mock mode.
+    if (state.preview === preview) clearPreview();
+  }
+}
+
+async function downloadAudio() {
+  const preview = state.preview;
+  if (!preview?.url || preview.checking || !currentPreview(preview)) return;
+  preview.checking = true;
+  try {
+    const detail = await apiRequest("GET", "/api/tasks/" + preview.taskId);
+    if (!currentPreview(preview)) return;
+    if (audioReceipt(detail, preview.kind)?.key !== preview.key) {
+      state.detailEpoch++;
+      return clearPreview();
+    }
+    const a = document.createElement("a");
+    a.href = preview.url;
+    a.download = `${detail.summary.utterance_id}-${preview.kind}.wav`;
+    a.click();
+  } catch {
+    if (state.preview === preview) {
+      state.detailEpoch++;
+      clearPreview();
+    }
+  } finally {
+    preview.checking = false;
   }
 }
 
@@ -718,7 +786,9 @@ function renderTaskDetail() {
     ? `失败（${s.error_code || "failed"}）`
     : `${st.label} · ${s.phase}`;
 
-  const cachedAudio = state.detailAudioCache[`${s.task_id}:${state.currentAudioKind}`] || "";
+  const receipt = !state.hidden && !state.disposed && state.routePath === "/tasks/" + s.task_id
+    ? audioReceipt(d, state.currentAudioKind) : null;
+  if (state.preview && state.preview.key !== receipt?.key) clearPreview();
   const detailTitle = s.title || d.title || `${role} · ${s.utterance_id}`;
 
   $("#taskDetailSection").innerHTML = `<div class="detail-shell">
@@ -783,7 +853,7 @@ function renderTaskDetail() {
               <span style="flex:1"></span>
               ${takeBtns}
             </div>
-            <audio id="detailAudioPlayer" controls preload="metadata" src="${esc(cachedAudio)}" style="width:100%;height:34px" aria-label="试听"></audio>
+            <audio id="detailAudioPlayer" controls preload="metadata" style="width:100%;height:34px" aria-label="试听"></audio>
           </div></div>
           <div class="result-controls">
             <span>结果只读，返修生成新 take，不覆盖已有字节</span>
@@ -911,8 +981,9 @@ function renderTaskDetail() {
     </section>
   </div>`;
 
-  if (done) {
-    void loadAudioForDetail(s.task_id, state.currentAudioKind);
+  if (receipt) {
+    if (state.preview?.url) $("#detailAudioPlayer").src = state.preview.url;
+    else if (!state.preview) void loadAudioForDetail(receipt);
   }
   notifyResize();
 }
@@ -949,8 +1020,10 @@ function clearBackoff() {
 }
 
 async function refreshAll() {
+  const epoch = state.detailEpoch;
   try {
     const ov = await apiRequest("GET", "/api/overview");
+    if (state.disposed || state.hidden || epoch !== state.detailEpoch) return;
     state.overview = ov;
     state.tasks = ov.recent_tasks || [];
     const workTotal = ov.kpis?.total_tasks;
@@ -965,11 +1038,11 @@ async function refreshAll() {
     if (state.routePath.startsWith("/tasks/")) {
       const taskId = state.routePath.slice("/tasks/".length);
       if (taskId) {
-        state.detail = await apiRequest("GET", `/api/tasks/${taskId}`);
-        renderTaskDetail();
+        await readDetail(taskId);
       }
     }
   } catch (err) {
+    if (epoch === state.detailEpoch) clearPreview();
     if (err && err.message === "ABORTED") return;
     state.loadingInitial = false;
     handleBackoffError();
@@ -977,19 +1050,29 @@ async function refreshAll() {
   }
 }
 
-async function openDetail(taskId) {
+async function readDetail(taskId) {
+  const epoch = ++state.detailEpoch;
+  try {
+    const detail = await apiRequest("GET", `/api/tasks/${taskId}`);
+    if (state.hidden || state.disposed || epoch !== state.detailEpoch) return;
+    if (detail?.summary?.task_id !== taskId) return clearPreview();
+    state.detail = detail;
+    clearBackoff();
+    renderTaskDetail();
+  } catch (err) {
+    if (epoch !== state.detailEpoch) return;
+    clearPreview();
+    if (err && err.message === "ABORTED") return;
+    handleBackoffError();
+  }
+}
+
+function openDetail(taskId) {
   state.detail = null;
   state.emoInspectMode = null;
   state.reviewFeedbackMessage = "";
   renderTaskDetail();
-  try {
-    state.detail = await apiRequest("GET", `/api/tasks/${taskId}`);
-    clearBackoff();
-    renderTaskDetail();
-  } catch (err) {
-    if (err && err.message === "ABORTED") return;
-    handleBackoffError();
-  }
+  return readDetail(taskId);
 }
 
 async function submitReview(decision) {
@@ -1027,6 +1110,8 @@ async function submitReview(decision) {
 
 function applyRoute(rawPath, pushToHost = false) {
   const path = canonicalPath(rawPath);
+  state.detailEpoch++;
+  clearPreview();
   state.routePath = path;
   if (pushToHost) {
     if (state.sdk) {
@@ -1198,14 +1283,7 @@ function bindEvents() {
       return;
     }
     if (e.target.closest("#btnDownloadAudio")) {
-      const tid = state.detail?.summary?.task_id;
-      const url = tid ? state.detailAudioCache[`${tid}:${state.currentAudioKind}`] : "";
-      if (url) {
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `${state.detail.summary.utterance_id}-${state.currentAudioKind}.wav`;
-        a.click();
-      }
+      void downloadAudio();
       return;
     }
     if (e.target.closest("#btnResetBackoff,#refreshTasks")) {
@@ -1328,7 +1406,7 @@ function mount() {
     if (root) ro.observe(root);
     const stopLife = state.sdk.lifecycle.subscribe((ev) => {
       if (ev === "hidden") {
-        state.hidden = true;
+        suspendDetail();
         speechCreator?.hide();
       } else if (ev === "active") {
         state.hidden = false;
@@ -1336,6 +1414,7 @@ function mount() {
         void refreshAll();
       } else if (ev === "dispose") {
         state.disposed = true;
+        suspendDetail();
         speechCreator?.hide();
         clearInterval(state.pollTimer);
         ro.disconnect();
@@ -1348,6 +1427,13 @@ function mount() {
     state.host.setDirty(false);
     notifyResize();
   } else {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) suspendDetail();
+      else {
+        state.hidden = false;
+        void refreshAll();
+      }
+    });
     window.addEventListener("hashchange", () => {
       applyRoute(window.location.hash.slice(1) || "/tasks", false);
     });
