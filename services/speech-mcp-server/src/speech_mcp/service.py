@@ -583,7 +583,8 @@ class Service:
         if action not in DESCRIPTIONS or name != "speech." + action:
             raise Failure("tool_not_found", 404)
         if isinstance(args, dict):
-            for field in ("budget_limit", "budget_unit", "price_ceiling", "total_budget", "budget_per_call", "points", "platform_points"):
+            for field in ("budget_limit", "budget_unit", "price_ceiling", "total_budget", "budget_per_call", "points", "platform_points",
+                          "budget", "quote_id", "approval", "approved", "approval_id", "budget_approved"):
                 if field in args or (action == "budget" and isinstance(args.get("arguments"), dict)
                                      and field in args["arguments"]):
                     error = Failure("unsupported_parameter", 422)

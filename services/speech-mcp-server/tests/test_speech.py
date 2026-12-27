@@ -337,7 +337,11 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
                            ("speech.create", dict(self.req, language="en-US", engine="indextts2"))]:
             with self.assertRaises(Failure):
                 await self.svc.call("speech.budget", {"tool": tool, "arguments": args}, self.p)
-        for field in ("budget_limit", "budget_unit", "price_ceiling", "points"):
+        for field in ("budget_limit", "budget_unit", "price_ceiling", "points",
+                      "budget", "quote_id", "approval", "approved", "approval_id", "budget_approved"):
+            with self.assertRaisesRegex(Failure, "unsupported_parameter") as quote:
+                await self.svc.call("speech.budget", {"tool": "speech.create", "arguments": {field: None}}, self.p)
+            self.assertEqual(quote.exception.field, field)
             with self.assertRaisesRegex(Failure, "unsupported_parameter") as caught:
                 await self.svc.call("speech.create", {**self.req, field: "0"}, self.p)
             self.assertEqual(caught.exception.field, field)
