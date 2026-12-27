@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from datetime import datetime, timezone
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
 
 import httpx
@@ -312,6 +312,28 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             args = dict(fixed_request(self.req), engine="indextts2", **patch)
             with self.assertRaises(Failure):
                 await self.svc.call("speech.budget", {"tool": "speech.create", "arguments": args}, self.p)
+
+    async def test_budget_uses_selected_route_only(self):
+        for engine in ("indextts2", "cosyvoice3"):
+            app = "speech-" + engine
+            runtime = AsyncMock()
+            runtime.base = f"http://{app}.verdantflare-app.svc.cluster.local:8080"
+            setattr(self.peers, "runtime" if engine == "indextts2" else "cosyvoice3_runtime", runtime)
+            args = dict(fixed_request(self.req), engine=engine)
+            request = {"tool": "speech.create", "arguments": args}
+            url = f"http://{app}-control.verdantflare-app.svc.cluster.local:8080/mcp"
+            for scheduled, endpoint, expected in [(True, "https://other.invalid/mcp", "free"),
+                                                   (False, url, "free"),
+                                                   (False, "https://other.invalid/mcp", "unknown")]:
+                self.svc.scheduler = SimpleNamespace(enabled=scheduled)
+                with patch.dict("os.environ", {engine.upper() + "_OPERATOR_MCP_URL": endpoint}):
+                    quote = await self.svc.call("speech.budget", request, self.p)
+                self.assertEqual(quote["status"], expected)
+                if expected == "free":
+                    self.assertEqual((quote["items"], quote["reason"], quote["points"]), ([], None, None))
+            runtime.json.assert_not_awaited()
+        self.peers.content.assert_not_awaited()
+        self.peers.profile.assert_not_awaited()
 
     async def test_budget_no_submission_or_reference_read(self):
         for engine in ("indextts2", "cosyvoice3"):

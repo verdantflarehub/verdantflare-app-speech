@@ -251,7 +251,7 @@ def scope(p, project_id):
 
 
 DESCRIPTIONS = {
-    "budget": "Estimate one speech operation without submitting it. Use tool and arguments. Missing pricing is reported as unknown.",
+    "budget": "Estimate one speech operation without submitting it. Use tool and arguments. Internal GPU synthesis costs zero. Unverified routes return unknown.",
     "capabilities": "Discover registered self-hosted speech engines and their per-engine capabilities.",
     "voices": "List World reference-voice assets and project candidate voice profiles in a readable project revision.",
     "create": "Generate one speech dialogue or narration take (Chinese Mandarin, Cantonese, Japanese, Korean, or English) using a pinned World reference voice or project voice profile.",

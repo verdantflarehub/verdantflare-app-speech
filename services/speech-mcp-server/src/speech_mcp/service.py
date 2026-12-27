@@ -532,6 +532,18 @@ class Service:
             items.append(await self.engine_runtime_info(p, "cosyvoice3"))
         return items
 
+    def synthesis_route(self, engine):
+        url, tool, app = self.operator_mcp_for(engine)
+        return (url if not getattr(self.scheduler, "enabled", False) else ""), tool, app
+
+    def internal_synthesis(self, engine):
+        """Match only the selected Station service, without contacting the worker."""
+        url, _, app = self.synthesis_route(engine)
+        if url:
+            return url == f"http://{app}-control.verdantflare-app.svc.cluster.local:8080/mcp"
+        base = getattr(self.runtime_for(engine), "base", None)
+        return base == f"http://{app}.verdantflare-app.svc.cluster.local:8080"
+
     async def budget(self, args, p):
         tool = args["tool"]
         action = tool.removeprefix("speech.")
@@ -562,10 +574,9 @@ class Service:
             basis.update(engine=engine, language=values["language"], characters=len(text),
                          segments=len(text.splitlines()), candidates=1,
                          voice_source="world_voice" if "world_voice" in values else "voice_profile")
-            # Self-hosting does not establish a zero price. Never open the voice
-            # asset, reserve the GPU or run the worker to estimate duration.
-            items.append({"source": engine, "unit": None, "amount": None})
-            reason = "speech_tariff_unavailable"
+            if not self.internal_synthesis(engine):
+                items.append({"source": engine, "unit": None, "amount": None})
+                reason = "speech_tariff_unavailable"
         return {"tool": tool, "estimated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                 "basis": basis, "status": "unknown" if items else "free",
                 "items": items, "reason": reason, "points": None}
@@ -732,8 +743,8 @@ class Service:
             return public(row, filter_nsfw_outputs=self.active_ratings())
         req_engine = args.get("engine") or "indextts2"
         resolved = resolve_inputs(opened, args)
-        op_url, canonical_tool, op_app_id = self.operator_mcp_for(req_engine)
-        forward = op_url and not getattr(self.scheduler, "enabled", False)
+        op_url, canonical_tool, op_app_id = self.synthesis_route(req_engine)
+        forward = bool(op_url)
         public_args, args = args, resolved
         if not forward:
             prior = await asyncio.to_thread(self.store.existing, p, args)
