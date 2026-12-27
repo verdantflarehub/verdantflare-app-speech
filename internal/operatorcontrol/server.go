@@ -191,7 +191,7 @@ func validSpeechInputs(args map[string]any, tool string) bool {
 func IndexTTS2Spec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "speech-indextts2",
-		AppVersion:  "0.2.7",
+		AppVersion:  "0.2.9",
 		DisplayName: "IndexTTS2",
 		Subtitle:    "情感可控零样本中文台词合成算子应用，支持参考干声与合成结果双轨试听。",
 		GPUCount:    1,
@@ -233,7 +233,7 @@ func IndexTTS2Spec() OperatorSpec {
 func CosyVoice3Spec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "speech-cosyvoice3",
-		AppVersion:  "0.2.7",
+		AppVersion:  "0.2.9",
 		DisplayName: "Fun-CosyVoice3-0.5B",
 		Subtitle:    "多语种（普通话／粤语／日语／韩语／英语）零样本语音合成算子应用。",
 		GPUCount:    1,
@@ -471,6 +471,10 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		rec, replayed, err := s.submitTask(r.Context(), "ui", userID, orgID, projectID, strings.TrimSpace(req.IdempotencyKey), req.Params)
 		if err != nil {
+			if errors.Is(err, errTaskWrite) {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"code": "INTERNAL_ERROR", "errorCode": "INTERNAL_ERROR", "message": err.Error(), "taskId": rec.TaskID})
+				return
+			}
 			if errors.Is(err, ErrIdempotencyConflict) {
 				writeErr(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", err.Error())
 				return
@@ -586,6 +590,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		params := cloneWithoutKeys(call.Arguments, "idempotency_key", "request_id")
 		rec, _, err := s.submitTask(r.Context(), "mcp", userID, orgID, strings.TrimSpace(projectID), strings.TrimSpace(idemKey), params)
 		if err != nil {
+			if errors.Is(err, errTaskWrite) {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32603, "message": err.Error(), "data": map[string]any{"task_id": rec.TaskID}}})
+				return
+			}
 			if errors.Is(err, ErrIdempotencyConflict) {
 				writeJSON(w, http.StatusConflict, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32009, "message": "IDEMPOTENCY_CONFLICT"}})
 				return
@@ -609,6 +617,18 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+var errTaskWrite = errors.New("task result not confirmed; check the original task before retrying")
+
+// Only persist the outcome after execution. Never detach admission or dispatch.
+func (s *Server) saveOutcome(ctx context.Context, rec TaskRecord) error {
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.Store.Update(writeCtx, rec); err != nil {
+		return errTaskWrite
+	}
+	return nil
+}
+
 func (s *Server) submitTask(ctx context.Context, source, userID, orgID, projectID, idemKey string, params map[string]any) (TaskRecord, bool, error) {
 	digest := computeDigest(params)
 	buildRecord := func(seq int64) TaskRecord {
@@ -630,6 +650,9 @@ func (s *Server) submitTask(ctx context.Context, source, userID, orgID, projectI
 	}
 	if s.Store != nil {
 		rec, replayed, err := s.Store.CreateOrReplay(ctx, buildRecord, orgID, projectID, idemKey, digest)
+		if replayed && rec.UserID != userID {
+			return TaskRecord{}, false, ErrIdempotencyConflict
+		}
 		if err != nil || replayed {
 			return rec, replayed, err
 		}
@@ -651,7 +674,9 @@ func (s *Server) submitTask(ctx context.Context, source, userID, orgID, projectI
 				rec.Result = out
 			}
 			rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-			_ = s.Store.Update(ctx, rec)
+			if err := s.saveOutcome(ctx, rec); err != nil {
+				return TaskRecord{TaskID: rec.TaskID}, false, err
+			}
 		}
 		return rec, false, nil
 	}
@@ -660,7 +685,7 @@ func (s *Server) submitTask(ctx context.Context, source, userID, orgID, projectI
 	if idemKey != "" {
 		for _, t := range s.tasks {
 			if t.OrganizationID == orgID && t.ProjectID == projectID && t.IdempotencyKey == idemKey {
-				if t.ParamsDigest != digest {
+				if t.UserID != userID || t.ParamsDigest != digest {
 					s.mu.Unlock()
 					return TaskRecord{}, false, ErrIdempotencyConflict
 				}

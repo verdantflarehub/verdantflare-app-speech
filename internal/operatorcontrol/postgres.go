@@ -268,7 +268,10 @@ func (s *PostgresTaskStore) Update(ctx context.Context, rec TaskRecord) error {
 		return err
 	}
 	upd := fmt.Sprintf(`UPDATE %s SET status = $1, record_json = $2::jsonb, updated_at = $3 WHERE organization_id = $4 AND task_id = $5`, s.table)
-	_, err = s.db.Exec(ctx, upd, rec.Status, string(raw), rec.UpdatedAt, rec.OrganizationID, rec.TaskID)
+	tag, err := s.db.Exec(ctx, upd, rec.Status, string(raw), rec.UpdatedAt, rec.OrganizationID, rec.TaskID)
+	if err == nil && tag.RowsAffected() != 1 {
+		return errors.New("task update did not match one record")
+	}
 	return err
 }
 
