@@ -650,15 +650,16 @@ async function loadAudioForDetail(receipt) {
   const preview = state.preview = { ...receipt };
   const { taskId, kind, slot } = receipt;
   try {
-    const res = await apiRequest("GET", `/api/tasks/${taskId}/audio/${kind}`);
+    const res = await state.sdk?.capabilities.call("speech.creation", {
+      action: "historyAudio", taskId, version: kind,
+      artifact_id: slot.artifact_id, sha256: slot.sha256, size: slot.size,
+    });
     if (!currentPreview(preview)) return;
     const prefix = "data:audio/wav;base64,";
-    if (res?.task_id !== taskId || res.kind !== kind || res.filename !== slot.name ||
-        res.mime !== slot.mime || res.size !== slot.size || res.sha256 !== slot.sha256 ||
-        !res.data_url?.startsWith(prefix) || res.data_url.length !== prefix.length + Math.ceil(slot.size / 3) * 4) {
+    if (!res?.url?.startsWith(prefix) || res.url.length !== prefix.length + Math.ceil(slot.size / 3) * 4) {
       return clearPreview();
     }
-    const raw = atob(res.data_url.slice(prefix.length));
+    const raw = atob(res.url.slice(prefix.length));
     if (raw.length !== slot.size) return clearPreview();
     const bytes = new Uint8Array(raw.length);
     for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
@@ -666,7 +667,7 @@ async function loadAudioForDetail(receipt) {
     if (!currentPreview(preview)) return;
     const hex = Array.from(new Uint8Array(digest), x => x.toString(16).padStart(2, "0")).join("");
     if (hex !== slot.sha256) return clearPreview();
-    preview.url = res.data_url;
+    preview.url = res.url;
     $("#detailAudioPlayer").src = preview.url;
   } catch {
     if (state.preview === preview) clearPreview();

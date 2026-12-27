@@ -245,9 +245,8 @@ def applications(service, mcp_token, registry=None, start_worker=True):
     @mcp.get("/api/tasks/{task_id}/audio/{kind}")
     @mcp.get("/speech/api/tasks/{task_id}/audio/{kind}")
     async def api_task_audio(task_id: str, kind: str, request: Request):
-        p = request_principal(request, allow_fallback=True)
-        include_nsfw = include_nsfw_from_headers(request.headers)
-        return await dash.task_audio(p, task_id, kind, include_nsfw=include_nsfw)
+        request_principal(request)
+        return JSONResponse({"code": "artifact_preview_required"}, status_code=410)
 
     @mcp.post("/api/tasks/{task_id}/review")
     @mcp.post("/speech/api/tasks/{task_id}/review")

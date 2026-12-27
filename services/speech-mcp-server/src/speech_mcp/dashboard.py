@@ -1,6 +1,5 @@
 """Speech Dashboard read/review API handlers scoped to the verified caller."""
 import asyncio
-import base64
 import contextlib
 import os
 import time
@@ -12,7 +11,6 @@ from .domain import (
     TaskNotFound,
     build_text_record,
     check_take_staleness,
-    digest,
     public,
     strict_json,
     validate,
@@ -453,43 +451,6 @@ class DashboardAPI:
             actor_user_id=actor_user_id,
             p=p,
         )
-
-    async def task_audio(self, p, task_id, kind, *, include_nsfw=False):
-        validate("id", task_id)
-        if kind not in ("original", "editing"):
-            raise Failure("invalid_arguments", 400)
-        row = await asyncio.to_thread(self.store.get_by_id, p, task_id)
-        if not include_nsfw and self.service.is_row_nsfw(row):
-            raise TaskNotFound("task_not_found", 404)
-        await self.peers.open(p, row["project_id"], write=False)
-        if row["status"] != "succeeded":
-            raise Failure("result_not_ready", 409)
-        filename = kind + ".wav"
-        outputs = (row.get("state") or {}).get("outputs") or []
-        entry = next((x for x in outputs if x.get("name") == filename), None)
-        if not entry:
-            raise Failure("result_not_ready", 409)
-        cref = entry.get("content_ref") if isinstance(entry, dict) else None
-        vid = (cref or {}).get("version_id") or (cref or {}).get("artifact_id")
-        if not include_nsfw and vid and self.service.active_ratings().is_nsfw(vid, task_id=task_id):
-            raise TaskNotFound("task_not_found", 404)
-        if entry.get("content_ref"):
-            data, _ = await self.peers.task_output_content(p, entry["content_ref"], row["project_id"], 16 << 20)
-        else:
-            rt_id = (row.get("state") or {}).get("runtime_task_id")
-            data = await self.peers.runtime.request(
-                p, "GET", f"/v1/tasks/{rt_id}/outputs/{filename}", project_id=row["project_id"], limit=16 << 20
-            )
-        b64 = base64.b64encode(data).decode("ascii")
-        return {
-            "task_id": task_id,
-            "kind": kind,
-            "filename": filename,
-            "mime": "audio/wav",
-            "size": len(data),
-            "sha256": digest(data),
-            "data_url": "data:audio/wav;base64," + b64,
-        }
 
     async def write_review(self, p, task_id, payload):
         validate("id", task_id)
