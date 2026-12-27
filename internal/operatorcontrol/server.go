@@ -191,7 +191,7 @@ func validSpeechInputs(args map[string]any, tool string) bool {
 func IndexTTS2Spec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "speech-indextts2",
-		AppVersion:  "0.2.6",
+		AppVersion:  "0.2.7",
 		DisplayName: "IndexTTS2",
 		Subtitle:    "情感可控零样本中文台词合成算子应用，支持参考干声与合成结果双轨试听。",
 		GPUCount:    1,
@@ -233,7 +233,7 @@ func IndexTTS2Spec() OperatorSpec {
 func CosyVoice3Spec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "speech-cosyvoice3",
-		AppVersion:  "0.2.6",
+		AppVersion:  "0.2.7",
 		DisplayName: "Fun-CosyVoice3-0.5B",
 		Subtitle:    "多语种（普通话／粤语／日语／韩语／英语）零样本语音合成算子应用。",
 		GPUCount:    1,
@@ -438,17 +438,28 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/v1/tasks" && r.Method == http.MethodPost {
-		if s.IsStopped != nil && s.IsStopped(r.Context()) {
-			writeErr(w, http.StatusConflict, "APP_STOPPED", "application is stopped")
-			return
-		}
 		var req struct {
 			ProjectID      string         `json:"projectId"`
 			IdempotencyKey string         `json:"idempotencyKey"`
 			Params         map[string]any `json:"params"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, (64<<10)+1))
+		var fields map[string]json.RawMessage
+		if err != nil || len(raw) > 64<<10 || json.Unmarshal(raw, &fields) != nil || fields == nil || json.Unmarshal(raw, &req) != nil {
 			writeErr(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid task payload")
+			return
+		}
+		field := removedBudgetField(fields)
+		if key := removedBudgetField(req.Params); field == "" && key != "" {
+			field = "params." + key
+		}
+		if field != "" {
+			const code = "unsupported_parameter"
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": code, "errorCode": code, "field": field, "message": "Remove this field and query the operator budget tool."})
+			return
+		}
+		if s.IsStopped != nil && s.IsStopped(r.Context()) {
+			writeErr(w, http.StatusConflict, "APP_STOPPED", "application is stopped")
 			return
 		}
 		if !validSpeechInputs(req.Params, s.Spec.Tool.Name) {
