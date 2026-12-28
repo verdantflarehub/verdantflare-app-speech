@@ -393,12 +393,13 @@ class Worker:
                 await self._clear_terminal_task_lease(info["task_id"], lid)
                 released.append(lid)
                 continue
+            # Reclaiming a lease does not mean its owner has archived the outputs.
+            # Only the worker finishing a task may exclude that task from the idle check.
             ok = await self._settle_and_release_lease(
                 live_lease,
                 target_identity=info["target_identity"],
                 reclaim_proof=info["reclaim_proof"],
                 runtime_task_id=info["runtime_task_id"],
-                exclude_task_id=info["task_id"] or None,
                 principal=info["principal"],
                 project_id=info["project_id"],
                 reason="startup_orphan_reconcile",
@@ -485,7 +486,6 @@ class Worker:
                 target_identity=info.get("target_identity"),
                 reclaim_proof=info.get("reclaim_proof"),
                 runtime_task_id=info.get("runtime_task_id") or "",
-                exclude_task_id=info.get("task_id") or None,
                 principal=info.get("principal"),
                 project_id=info.get("project_id"),
                 reason="deferred_orphan_reconcile",

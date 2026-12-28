@@ -36,6 +36,36 @@ class ResultReconciliationTest(unittest.IsolatedAsyncioTestCase):
         worker._ensure_gpu = AsyncMock(side_effect=Failure("waiting_gpu_lease", 503, True))
         return worker, row, response
 
+    async def test_orphan_recovery_keeps_the_last_result_available_until_archived(self):
+        for phase in ("inference", "archive"):
+            with self.subTest(phase=phase):
+                worker, row, _ = self.make_worker()
+                row["phase"] = phase
+                runtime_id = row["state"]["runtime_task_id"]
+                lease = dict(row["state"]["gpu_scheduler_lease"], state="reclaiming", pod_uid="pod")
+                worker.scheduler.list_own_leases = Mock(return_value=[lease])
+                worker.gpu = SimpleNamespace(scale_enabled=True, replicas_for=lambda: 1,
+                                             deployment_pods=lambda: ["pod"], stop_deployment_and_wait=Mock())
+                worker._probe_runtime_health = AsyncMock(return_value={"active_tasks": 0})
+                worker._probe_reclaim_guard = AsyncMock(return_value={
+                    "proof_source": "receiver_guard", "token_sealed": True,
+                    "active_tasks": 0, "revoked_lease_id": lease["lease_id"],
+                })
+                summary = await worker.reconcile_startup_leases()
+                worker.gpu.stop_deployment_and_wait.assert_not_called()
+                self.assertEqual(summary["deferred"], [lease["lease_id"]])
+                self.assertEqual(await worker._drain_orphan_leases(), 0)
+                worker.gpu.stop_deployment_and_wait.assert_not_called()
+                worker.scheduler.release.assert_not_called()
+                worker.scheduler.acquire.assert_not_called()
+                self.assertEqual(row["state"]["runtime_task_id"], runtime_id)
+
+                row.update(phase="complete", status="succeeded")
+                self.assertEqual(await worker._drain_orphan_leases(), 1)
+                worker.gpu.stop_deployment_and_wait.assert_called_once()
+                worker.scheduler.release.assert_called_once()
+                self.assertEqual(await worker._drain_orphan_leases(), 0)
+
     async def test_failure_log_is_bounded_and_claim_does_not_reuse_previous_phase(self):
         worker, row, _ = self.make_worker()
         worker.scheduler.enabled = False
