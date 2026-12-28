@@ -260,8 +260,31 @@ DESCRIPTIONS = {
     "list": "List speech tasks for the caller (NSFW items are unconditionally excluded from MCP responses).",
     "rate_content": "Record content rating (general or nsfw) for a fixed Speech audio output in its project. Add-only; cannot clear an existing nsfw rating.",
 }
-TOOLS = [{"name": "speech." + k, "description": v,
-          "inputSchema": {**CONTRACT["$defs"][k], "$defs": CONTRACT["$defs"]}}
+
+
+def _tool_input(kind):
+    """Publish only the local schema definitions reachable from this input."""
+    definitions = CONTRACT["$defs"]
+    schema = dict(definitions[kind])
+    used = {}
+    pending = [schema]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+        elif isinstance(node, dict):
+            pending.extend(node.values())
+            if "$ref" in node:
+                key = node["$ref"].removeprefix("#/$defs/")
+                if key not in used:
+                    used[key] = definitions[key]
+                    pending.append(used[key])
+    if used:
+        schema["$defs"] = used
+    return schema
+
+
+TOOLS = [{"name": "speech." + k, "description": v, "inputSchema": _tool_input(k)}
          for k, v in DESCRIPTIONS.items()]
 SPEECH_TOOLS_SCHEMA = TOOLS
 

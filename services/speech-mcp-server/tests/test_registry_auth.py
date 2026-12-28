@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import unittest
@@ -14,6 +15,37 @@ class RegistryAuthTest(unittest.IsolatedAsyncioTestCase):
         registry.http=httpx.AsyncClient(transport=httpx.MockTransport(handler),follow_redirects=False)
         self.addAsyncCleanup(registry.close)
         return registry
+
+    async def test_registration_only_exposes_referenced_speech_inputs(self):
+        from speech_mcp.domain import CONTRACT, TOOLS
+        from jsonschema import Draft202012Validator
+
+        registered = []
+        def handler(request):
+            if request.url.path.endswith("/kv/put"):
+                payload = json.loads(base64.b64decode(json.loads(request.content)["value"]))
+                registered.extend(payload["tools"])
+            return httpx.Response(200, json={"ID": "1"})
+
+        registry = await self.registry(handler, False)
+        await registry.register()
+        self.assertEqual(registered, TOOLS)
+        expected = {
+            "budget": set(), "capabilities": set(), "list": set(),
+            "create": {"id", "emotion_vector", "world_voice", "fixed_artifact_id"},
+            "voices": {"id"}, "result": {"id"}, "status": {"id"},
+            "rate_content": {"id", "fixed_artifact_id"},
+        }
+        self.assertEqual({t["name"] for t in registered}, {"speech." + k for k in expected})
+        for tool in registered:
+            kind = tool["name"].split(".")[1]
+            schema = dict(tool["inputSchema"])
+            Draft202012Validator.check_schema(schema)
+            refs = schema.pop("$defs", {})
+            self.assertEqual(schema, CONTRACT["$defs"][kind])
+            self.assertEqual(set(refs), expected[kind])
+            for key, definition in refs.items():
+                self.assertEqual(definition, CONTRACT["$defs"][key])
 
     async def test_anonymous_legacy_registration(self):
         paths=[]
