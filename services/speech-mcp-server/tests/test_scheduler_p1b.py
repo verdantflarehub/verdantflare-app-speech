@@ -129,6 +129,7 @@ class SpeechSchedulerP1bTest(unittest.IsolatedAsyncioTestCase):
             if path == "/health":
                 return {
                     "ready": True,
+                    "active_tasks": 0,
                     "runtime_identity": {
                         "pod_uid": "pod-indextts2-1",
                         "container_id": "cid-indextts2-1",

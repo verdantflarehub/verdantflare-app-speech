@@ -90,6 +90,32 @@ class ResultReconciliationTest(unittest.IsolatedAsyncioTestCase):
         worker.scheduler.acquire.assert_not_called()
         self.assertEqual(row["phase"], "archive")
 
+    async def test_scale_down_requires_explicit_zero_in_health_and_guard(self):
+        worker, row, _ = self.make_worker()
+        row.update(phase="complete", status="succeeded")
+        lease = dict(row["state"]["gpu_scheduler_lease"], state="reclaiming")
+        bound = dict(lease, pod_uid="pod")
+        worker.gpu = SimpleNamespace(scale_enabled=True, replicas_for=lambda: 1, idle_seconds=0,
+                                     deployment_pods=lambda: ["pod"], stop_deployment_and_wait=Mock())
+        proof = {"proof_source": "receiver_guard", "token_sealed": True,
+                 "active_tasks": 0, "revoked_lease_id": lease["lease_id"]}
+        worker._probe_reclaim_guard = AsyncMock(return_value=None)
+        for health in ({}, {"active_tasks": None}, {"active_tasks": False}, {"active_tasks": "0"},
+                       {"active_tasks": 0.5}, {"active_tasks": -1}, {"active_tasks": 1}):
+            with self.subTest(health=health):
+                worker._probe_runtime_health = AsyncMock(return_value=health)
+                await worker._reconcile_scheduler_idle()
+                worker.gpu.stop_deployment_and_wait.assert_not_called()
+                for candidate in (lease, bound):
+                    self.assertFalse(await worker._settle_and_release_lease(candidate, reclaim_proof=proof))
+                worker._probe_runtime_health = AsyncMock(return_value={"active_tasks": 0})
+                invalid = dict(proof)
+                invalid.pop("active_tasks")
+                invalid.update(health)
+                self.assertFalse(await worker._settle_and_release_lease(bound, reclaim_proof=invalid))
+                worker.gpu.stop_deployment_and_wait.assert_not_called()
+                worker.scheduler.release.assert_not_called()
+
     async def test_orphan_recovery_keeps_the_last_result_available_until_archived(self):
         for phase in ("inference", "archive"):
             with self.subTest(phase=phase):

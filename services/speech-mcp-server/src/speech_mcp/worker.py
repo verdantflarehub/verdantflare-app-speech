@@ -82,6 +82,11 @@ def _has_concrete_identity(ident: object) -> bool:
     return True
 
 
+def _reports_no_active_tasks(report: object) -> bool:
+    count = report.get("active_tasks") if isinstance(report, dict) else None
+    return type(count) is int and count == 0
+
+
 def _is_sealed_reclaim_proof(proof: object, lease_id: str) -> bool:
     if not isinstance(proof, dict):
         return False
@@ -89,10 +94,7 @@ def _is_sealed_reclaim_proof(proof: object, lease_id: str) -> bool:
         return False
     if proof.get("token_sealed") is not True:
         return False
-    try:
-        if int(proof.get("active_tasks", 1)) != 0:
-            return False
-    except (TypeError, ValueError):
+    if not _reports_no_active_tasks(proof):
         return False
     if str(proof.get("revoked_lease_id") or "").strip() != str(lease_id).strip():
         return False
@@ -237,7 +239,7 @@ class Worker:
         if mono() - self._scheduler_idle_since < idle_budget:
             return
         health = await self._probe_runtime_health()
-        if not isinstance(health, dict) or int(health.get("active_tasks") or 0) != 0:
+        if not _reports_no_active_tasks(health):
             return
         await asyncio.to_thread(self.gpu.stop_deployment_and_wait)
         self._scheduler_idle_since = None
@@ -1248,7 +1250,9 @@ class Worker:
                         health: dict | None = None
                         with contextlib.suppress(Exception):
                             health = await self._probe_runtime_health(p=principal, project_id=project_id, engine=eng)
-                        if isinstance(health, dict) and int(health.get("active_tasks") or 0) > 0:
+                        # A failed cold start can have no receiver to answer /health.
+                        # Preserve abort_unstarted only for that unbound path.
+                        if health is not None and not _reports_no_active_tasks(health):
                             return False
                         try:
                             await asyncio.to_thread(self.gpu.stop_deployment_and_wait, *dep_args, lease_id=lid)
@@ -1345,7 +1349,7 @@ class Worker:
             health = await self._probe_runtime_health(p=principal, project_id=project_id, engine=eng)
         except Exception:
             health = None
-        if not isinstance(health, dict) or int(health.get("active_tasks") or 0) != 0:
+        if not _reports_no_active_tasks(health):
             log.info("speech_scale_down_blocked_active_runtime_queue lease_id=%s", lid)
             return False
         if isinstance(health.get("runtime_identity"), dict) and not ident.get("pod_uid"):
