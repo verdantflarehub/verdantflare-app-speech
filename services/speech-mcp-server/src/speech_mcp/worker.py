@@ -727,10 +727,11 @@ class Worker:
             if release_gpu:
                 await asyncio.to_thread(self.gpu.release)
         finally:
+            # Re-awaiting a failed step first can strand its claim heartbeat.
+            # Stop both tasks before draining them, preserving the original error.
             for task in (operation, heartbeat):
                 task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Failure):
-                    await task
+            await asyncio.gather(operation, heartbeat, return_exceptions=True)
 
     async def save(self, row, **kwargs):
         await asyncio.to_thread(self.store.save, row, **kwargs)

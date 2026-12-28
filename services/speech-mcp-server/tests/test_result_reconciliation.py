@@ -36,6 +36,38 @@ class ResultReconciliationTest(unittest.IsolatedAsyncioTestCase):
         worker._ensure_gpu = AsyncMock(side_effect=Failure("waiting_gpu_lease", 503, True))
         return worker, row, response
 
+    async def test_unexpected_poll_error_stops_claim_renewal_before_recovery(self):
+        worker, row, _ = self.make_worker()
+        original = row["state"]["runtime_task_id"]
+        active = asyncio.Event()
+        heartbeat = None
+
+        async def renew_while_running(_row):
+            nonlocal heartbeat
+            heartbeat = asyncio.current_task()
+            active.set()
+            await asyncio.Event().wait()
+
+        async def poll_failed(_row):
+            await active.wait()
+            raise RuntimeError("poll failed")
+
+        with patch.object(worker, "renew", renew_while_running), patch.object(worker, "step", poll_failed):
+            with self.assertRaisesRegex(RuntimeError, "poll failed"):
+                await worker.process(row)
+        try:
+            self.assertTrue(heartbeat.done(), "failed phase still renews its claim")
+        finally:
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
+        self.assertEqual(row["phase"], "inference")
+        self.assertEqual(row["state"]["runtime_task_id"], original)
+        worker.scheduler.release.assert_not_called()
+        await worker.process(row)
+        self.assertEqual(row["phase"], "archive")
+        self.assertEqual(row["state"]["runtime_task_id"], original)
+        worker.scheduler.acquire.assert_not_called()
+
     async def test_completed_result_archives_despite_busy_admission(self):
         worker, row, _ = self.make_worker()
         await worker.process(row)
