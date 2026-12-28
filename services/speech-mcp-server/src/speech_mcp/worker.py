@@ -25,6 +25,27 @@ log = logging.getLogger("speech_worker")
 MAX_RESIDENT_PROCS = 128
 
 
+def _log_worker_failure(row, error):
+    # Never format exception text, arbitrary type names, frames or task values.
+    phase = row.get("phase") if isinstance(row, dict) else "claim"
+    if type(phase) is not str or phase not in {
+        "claim", "reference", "loading_model", "submit", "inference", "archive", "complete"
+    }:
+        phase = "unknown"
+    category = next((label for cls, label in (
+        (TimeoutError, "timeout"), (OSError, "io"), (LookupError, "lookup"),
+        (TypeError, "type"), (ValueError, "value"), (RuntimeError, "runtime"),
+    ) if isinstance(error, cls)), "other")
+    line = 0
+    trace = error.__traceback__
+    while trace is not None:
+        if trace.tb_frame.f_globals is globals():
+            line = trace.tb_lineno
+        trace = trace.tb_next
+    log.error("speech_worker_dependency_failure phase=%s category=%s worker_line=%d",
+              phase, category, line)
+
+
 def _finite_float(value: object) -> float | None:
     if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -659,6 +680,7 @@ class Worker:
                 await self.reconcile_startup_leases()
             self._last_pending_flush = time.monotonic()
         while True:
+            row = None
             try:
                 if self.scheduler.enabled and (time.monotonic() - self._last_pending_flush) >= 10.0:
                     self._last_pending_flush = time.monotonic()
@@ -673,9 +695,8 @@ class Worker:
                     await asyncio.sleep(1)
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                # Exception strings can contain database credentials or task text.
-                log.error("speech_worker_dependency_failure")
+            except Exception as error:
+                _log_worker_failure(row, error)
                 await asyncio.sleep(5)
 
     async def process(self, row):

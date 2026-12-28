@@ -36,6 +36,24 @@ class ResultReconciliationTest(unittest.IsolatedAsyncioTestCase):
         worker._ensure_gpu = AsyncMock(side_effect=Failure("waiting_gpu_lease", 503, True))
         return worker, row, response
 
+    async def test_failure_log_is_bounded_and_claim_does_not_reuse_previous_phase(self):
+        worker, row, _ = self.make_worker()
+        worker.scheduler.enabled = False
+        worker.store.claim = Mock(side_effect=[
+            row, TimeoutError("private database"), {"phase": ["private"]}, asyncio.CancelledError()
+        ])
+        worker.process = AsyncMock(side_effect=[KeyError("private text"), Exception("private")])
+        with self.assertLogs("speech_worker", level="ERROR") as logs, patch(
+            "speech_mcp.worker.asyncio.sleep", new_callable=AsyncMock
+        ), self.assertRaises(asyncio.CancelledError):
+            await worker.run()
+        self.assertEqual(len(logs.records), 3)
+        for record, phase, category in zip(logs.records, ("inference", "claim", "unknown"),
+                                           ("lookup", "timeout", "other")):
+            self.assertRegex(record.getMessage(),
+                             rf"^speech_worker_dependency_failure phase={phase} category={category} worker_line=[1-9]\d*$")
+            self.assertIsNone(record.exc_info)
+
     async def test_unexpected_poll_error_stops_claim_renewal_before_recovery(self):
         worker, row, _ = self.make_worker()
         original = row["state"]["runtime_task_id"]
