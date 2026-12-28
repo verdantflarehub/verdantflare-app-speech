@@ -1172,7 +1172,7 @@ class SchedulerLeaseClient:
                 state = str(item.get("state") or "").strip().lower()
                 if state in unsettled:
                     seen.add(lid)
-                    out.append(dict(item))
+                    out.append(dict(item, holder_app_id=target_holder))
         return out
 
     def list_pending_release_ids(self) -> list[str]:

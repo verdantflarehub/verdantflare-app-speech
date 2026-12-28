@@ -265,6 +265,7 @@ class Worker:
             if isinstance(item, dict) and str(item.get("lease_id") or "").strip()
         }
 
+        local_engines: dict[str, str] = {}
         adopted_ids: set[str] = set()
         orphan_entries: dict[str, dict] = {}
 
@@ -276,6 +277,8 @@ class Worker:
             lid = str(lease.get("lease_id") or "").strip()
             if not lid:
                 continue
+            if (state.get("profile") or {}).get("engine") or (row.get("request") or {}).get("engine"):
+                local_engines[lid] = self._row_engine(row)
             is_active_task = (
                 row.get("status") in {"pending", "running"}
                 and row.get("phase") in {"reference", "loading_model", "submit", "inference", "archive"}
@@ -362,6 +365,11 @@ class Worker:
             }
 
         for lid, info in orphan_entries.items():
+            # A refreshed scheduler snapshot need not repeat the original engine.
+            holder = info["lease"].get("holder_app_id")
+            cosy_holder = holder and holder in ("speech-cosyvoice3", self._deployment_for("cosyvoice3"))
+            engine = local_engines.get(lid, "cosyvoice3" if cosy_holder else "indextts2")
+            info["engine"] = engine
             self._register_orphan_lease(
                 info["lease"],
                 target_identity=info["target_identity"],
@@ -370,6 +378,7 @@ class Worker:
                 task_id=info["task_id"],
                 principal=info["principal"],
                 project_id=info["project_id"],
+                engine=engine,
             )
 
         for lid, info in list(orphan_entries.items()):
@@ -403,6 +412,7 @@ class Worker:
                 principal=info["principal"],
                 project_id=info["project_id"],
                 reason="startup_orphan_reconcile",
+                engine=info["engine"],
             )
             if ok:
                 self._pop_orphan_lease(lid)
@@ -489,6 +499,7 @@ class Worker:
                 principal=info.get("principal"),
                 project_id=info.get("project_id"),
                 reason="deferred_orphan_reconcile",
+                engine=info["engine"],
             )
             if ok:
                 self._pop_orphan_lease(lid)

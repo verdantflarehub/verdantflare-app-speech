@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from speech_mcp.domain import Failure, new_id
+from speech_mcp.gpu_lease import SchedulerLeaseClient
 from speech_mcp.worker import Worker
 from test_speech import MemoryStore, fixture
 
@@ -65,6 +66,62 @@ class ResultReconciliationTest(unittest.IsolatedAsyncioTestCase):
                 worker.gpu.stop_deployment_and_wait.assert_called_once()
                 worker.scheduler.release.assert_called_once()
                 self.assertEqual(await worker._drain_orphan_leases(), 0)
+
+    def test_recovery_preserves_proxy_holder_and_skips_mismatched_leases(self):
+        client = SchedulerLeaseClient(enabled=True, operator_lease_proxies={"speech-cosyvoice3": "http://unused"})
+        response = Mock(status_code=200, content=b"[]")
+        response.json.return_value = [
+            {"lease_id": "original", "state": "reclaiming"},
+            {"lease_id": "other", "state": "running", "holder_app_id": "speech-indextts2"},
+        ]
+        with patch.object(client, "_request_raw", return_value=response):
+            self.assertEqual(client.list_own_leases(), [
+                {"lease_id": "original", "state": "reclaiming", "holder_app_id": "speech-cosyvoice3"}
+            ])
+
+    async def test_orphan_recovery_keeps_engine_at_startup_and_retry(self):
+        for source in ("profile", "request", "remote", "holder", "default"):
+            with self.subTest(source=source):
+                worker, row, _ = self.make_worker()
+                lease = dict(row["state"]["gpu_scheduler_lease"], state="reclaiming", pod_uid="pod")
+                row["state"]["profile"].pop("engine", None)
+                row["request"].pop("engine", None)
+                if source in ("remote", "holder"):
+                    if source == "remote":
+                        worker.store.rows.clear()
+                    lease["holder_app_id"] = "speech-cosyvoice3"
+                elif source == "profile":
+                    row["state"]["profile"]["engine"] = "cosyvoice3"
+                elif source == "request":
+                    row["request"]["engine"] = "cosyvoice3"
+                worker.scheduler.list_own_leases = Mock(return_value=[lease])
+                worker._settle_and_release_lease = AsyncMock(return_value=False)
+                await worker.reconcile_startup_leases()
+                await worker._drain_orphan_leases()
+                engine = "indextts2" if source == "default" else "cosyvoice3"
+                self.assertEqual([c.kwargs.get("engine", "indextts2")
+                                  for c in worker._settle_and_release_lease.await_args_list], [engine, engine])
+
+    async def test_deferred_release_uses_the_original_cosyvoice_deployment(self):
+        worker, row, _ = self.make_worker()
+        lease = dict(row["state"]["gpu_scheduler_lease"], state="reclaiming", pod_uid="pod")
+        row.update(phase="complete", status="succeeded")
+        worker.gpu = SimpleNamespace(scale_enabled=True, replicas_for=Mock(return_value=1),
+                                     deployment_pods=Mock(return_value=["pod"]), stop_deployment_and_wait=Mock())
+        worker._probe_runtime_health = AsyncMock(return_value={"active_tasks": 0})
+        worker._probe_reclaim_guard = AsyncMock(return_value={
+            "proof_source": "receiver_guard", "token_sealed": True,
+            "active_tasks": 0, "revoked_lease_id": lease["lease_id"],
+        })
+        worker._register_orphan_lease(lease, engine="cosyvoice3")
+        self.assertEqual(await worker._drain_orphan_leases(), 1)
+        worker.gpu.replicas_for.assert_called_once_with("speech-cosyvoice3")
+        worker.gpu.deployment_pods.assert_called_once_with("speech-cosyvoice3")
+        worker.gpu.stop_deployment_and_wait.assert_called_once()
+        self.assertEqual(worker.gpu.stop_deployment_and_wait.call_args.args, ("speech-cosyvoice3",))
+        self.assertEqual(worker.gpu.stop_deployment_and_wait.call_args.kwargs["lease_id"], lease["lease_id"])
+        self.assertEqual(worker._probe_runtime_health.await_args.kwargs["engine"], "cosyvoice3")
+        self.assertEqual(worker._probe_reclaim_guard.await_args.kwargs["engine"], "cosyvoice3")
 
     async def test_failure_log_is_bounded_and_claim_does_not_reuse_previous_phase(self):
         worker, row, _ = self.make_worker()

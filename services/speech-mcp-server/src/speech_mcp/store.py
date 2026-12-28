@@ -255,7 +255,8 @@ class Store:
     def list_tasks_with_scheduler_leases(self) -> list[dict]:
         with self.connect() as c:
             return c.execute(
-                """SELECT task_id, project_id, status, phase, state, principal
+                """SELECT task_id, project_id, status, phase, state, principal,
+                          jsonb_build_object('engine', request->'engine') AS request
                    FROM speech_tasks
                    WHERE jsonb_typeof(state->'gpu_scheduler_lease') = 'object'
                    ORDER BY updated_at ASC"""
