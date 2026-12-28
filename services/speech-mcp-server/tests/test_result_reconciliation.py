@@ -116,6 +116,63 @@ class ResultReconciliationTest(unittest.IsolatedAsyncioTestCase):
                 worker.gpu.stop_deployment_and_wait.assert_not_called()
                 worker.scheduler.release.assert_not_called()
 
+    async def test_deferred_release_does_not_race_idle_poll_or_archive(self):
+        for first, second in (("poll", "idle"), ("archive", "poll"), ("idle", "archive")):
+            with self.subTest(first=first, second=second):
+                worker, row, _ = self.make_worker()
+                lease = row["state"]["gpu_scheduler_lease"]
+                worker._register_orphan_lease(lease, task_id=row["task_id"])
+                entered, resume = asyncio.Event(), asyncio.Event()
+
+                async def settle(*args, **kwargs):
+                    entered.set()
+                    await resume.wait()
+                    return True
+
+                worker._settle_and_release_lease = AsyncMock(side_effect=settle)
+
+                def attempt(path):
+                    if path == "archive":
+                        return worker._release_scheduler_lease(row)
+                    return worker._drain_orphan_leases()
+
+                one = asyncio.create_task(attempt(first))
+                await entered.wait()
+                two = asyncio.create_task(attempt(second))
+                await asyncio.sleep(0)
+                resume.set()
+                await asyncio.gather(one, two)
+                worker._settle_and_release_lease.assert_awaited_once()
+                self.assertFalse(worker._orphan_leases)
+                if "archive" in (first, second):
+                    self.assertNotIn("gpu_scheduler_lease", row["state"])
+
+    async def test_unconfirmed_refresh_keeps_the_original_pending_lease(self):
+        worker, row, _ = self.make_worker()
+        lease = row["state"]["gpu_scheduler_lease"]
+        worker._register_orphan_lease(dict(lease, pod_uid="original"), task_id=row["task_id"])
+        invalid = [TimeoutError(), {}, dict(lease, lease_id="other", state="released"),
+                   dict(lease, state=""), lease, dict(lease, pod_uid="other")]
+        worker.scheduler.get_lease = Mock(side_effect=[*invalid, dict(lease, state="released")])
+        worker._settle_and_release_lease = AsyncMock()
+        for _ in invalid:
+            self.assertEqual(await worker._drain_orphan_leases(), 0)
+            self.assertIn(lease["lease_id"], worker._orphan_leases)
+        self.assertEqual(await worker._drain_orphan_leases(), 1)
+        worker._settle_and_release_lease.assert_not_awaited()
+
+    async def test_cancelled_recovery_remains_retryable(self):
+        worker, row, _ = self.make_worker()
+        lease = row["state"]["gpu_scheduler_lease"]
+        worker._register_orphan_lease(lease, task_id=row["task_id"])
+        worker._settle_and_release_lease = AsyncMock(side_effect=[asyncio.CancelledError(), False, True])
+        with self.assertRaises(asyncio.CancelledError):
+            await worker._drain_orphan_leases()
+        self.assertEqual(await worker._drain_orphan_leases(), 0)
+        self.assertIn(lease["lease_id"], worker._orphan_leases)
+        self.assertEqual(await worker._drain_orphan_leases(), 1)
+        self.assertFalse(worker._orphan_leases)
+
     async def test_orphan_recovery_keeps_the_last_result_available_until_archived(self):
         for phase in ("inference", "archive"):
             with self.subTest(phase=phase):

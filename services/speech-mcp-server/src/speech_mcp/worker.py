@@ -179,6 +179,7 @@ class Worker:
             return
         with self._orphan_lock:
             self._orphan_leases[lid] = {
+                "recovery_lock": asyncio.Lock(),
                 "lease": dict(lease),
                 "target_identity": dict(target_identity) if isinstance(target_identity, dict) else {},
                 "reclaim_proof": dict(reclaim_proof) if isinstance(reclaim_proof, dict) else None,
@@ -381,42 +382,10 @@ class Worker:
                 engine=engine,
             )
 
-        for lid, info in list(orphan_entries.items()):
-            live_lease = info["lease"]
-            if hasattr(self.scheduler, "get_lease"):
-                try:
-                    fetched = await asyncio.to_thread(self.scheduler.get_lease, lid)
-                    if isinstance(fetched, dict) and fetched.get("lease_id"):
-                        live_lease = fetched
-                except SchedulerError as exc:
-                    if exc.status_code == 404:
-                        self._pop_orphan_lease(lid)
-                        await self._clear_terminal_task_lease(info["task_id"], lid)
-                        released.append(lid)
-                        continue
-                except Exception:
-                    pass
-            lstate = str(live_lease.get("state") or "").strip().lower()
-            if lstate in {"released", "expired"}:
-                self._pop_orphan_lease(lid)
-                await self._clear_terminal_task_lease(info["task_id"], lid)
-                released.append(lid)
-                continue
-            # Reclaiming a lease does not mean its owner has archived the outputs.
-            # Only the worker finishing a task may exclude that task from the idle check.
-            ok = await self._settle_and_release_lease(
-                live_lease,
-                target_identity=info["target_identity"],
-                reclaim_proof=info["reclaim_proof"],
-                runtime_task_id=info["runtime_task_id"],
-                principal=info["principal"],
-                project_id=info["project_id"],
-                reason="startup_orphan_reconcile",
-                engine=info["engine"],
-            )
-            if ok:
-                self._pop_orphan_lease(lid)
-                await self._clear_terminal_task_lease(info["task_id"], lid)
+        for lid in orphan_entries:
+            with self._orphan_lock:
+                info = self._orphan_leases.get(lid)
+            if info and await self._recover_pending_lease(lid, info, reason="startup_orphan_reconcile"):
                 released.append(lid)
             else:
                 deferred.append(lid)
@@ -469,43 +438,61 @@ class Worker:
 
     async def _drain_orphan_leases(self) -> int:
         with self._orphan_lock:
-            items = [(lid, dict(entry)) for lid, entry in self._orphan_leases.items()]
+            items = list(self._orphan_leases.items())
         drained = 0
         for lid, info in items:
+            if await self._recover_pending_lease(lid, info, reason="deferred_orphan_reconcile"):
+                drained += 1
+        return drained
+
+    async def _recover_pending_lease(self, lid, info, *, reason) -> bool:
+        # Polling and idle reconciliation share a loop. Never retry a stale
+        # snapshot, or queue a second stop behind a recovery already in flight.
+        lock = info["recovery_lock"]
+        if lock.locked():
+            return False
+        async with lock:
+            with self._orphan_lock:
+                if self._orphan_leases.get(lid) is not info:
+                    return False
             live_lease = dict(info["lease"])
             if hasattr(self.scheduler, "get_lease"):
                 try:
                     fetched = await asyncio.to_thread(self.scheduler.get_lease, lid)
-                    if isinstance(fetched, dict) and fetched.get("lease_id"):
-                        live_lease = fetched
+                    if not isinstance(fetched, dict) or fetched.get("lease_id") != lid:
+                        return False
+                    state = str(fetched.get("state") or "").strip().lower()
+                    if not state:
+                        return False
+                    if state not in {"released", "expired"}:
+                        # A partial refresh must not turn a bound receiver into a cold-start abort.
+                        bound = live_lease.get("pod_uid") or info["target_identity"].get("pod_uid")
+                        if bound and fetched.get("pod_uid") != bound:
+                            return False
+                    live_lease = fetched
                 except SchedulerError as exc:
-                    if exc.status_code == 404:
-                        self._pop_orphan_lease(lid)
-                        await self._clear_terminal_task_lease(info.get("task_id") or "", lid)
-                        drained += 1
-                        continue
+                    if exc.status_code != 404:
+                        return False
+                    live_lease = {"state": "expired"}
                 except Exception:
-                    pass
-            if str(live_lease.get("state") or "").strip().lower() in {"released", "expired"}:
-                self._pop_orphan_lease(lid)
-                await self._clear_terminal_task_lease(info.get("task_id") or "", lid)
-                drained += 1
-                continue
-            ok = await self._settle_and_release_lease(
-                live_lease,
-                target_identity=info.get("target_identity"),
-                reclaim_proof=info.get("reclaim_proof"),
-                runtime_task_id=info.get("runtime_task_id") or "",
-                principal=info.get("principal"),
-                project_id=info.get("project_id"),
-                reason="deferred_orphan_reconcile",
-                engine=info["engine"],
-            )
-            if ok:
-                self._pop_orphan_lease(lid)
-                await self._clear_terminal_task_lease(info.get("task_id") or "", lid)
-                drained += 1
-        return drained
+                    return False
+            if str(live_lease.get("state") or "").strip().lower() not in {"released", "expired"}:
+                # Only the worker finishing a task may exclude it from the idle check.
+                ok = await self._settle_and_release_lease(
+                    live_lease,
+                    target_identity=info["target_identity"],
+                    reclaim_proof=info["reclaim_proof"],
+                    runtime_task_id=info["runtime_task_id"],
+                    principal=info["principal"],
+                    project_id=info["project_id"],
+                    reason=reason,
+                    engine=info["engine"],
+                )
+                if not ok:
+                    return False
+            self._pop_orphan_lease(lid)
+            await self._clear_terminal_task_lease(info["task_id"], lid)
+            return True
 
     def _list_local_lease_rows(self) -> list[dict]:
         if _has_custom_attr(self.store, "list_tasks_with_scheduler_leases") or hasattr(
@@ -1435,6 +1422,24 @@ class Worker:
             state.pop("gpu_scheduler_lease", None)
             state.pop("gpu_queue", None)
             return
+        lid = str(lease["lease_id"])
+        with self._orphan_lock:
+            pending = self._orphan_leases.get(lid)
+        if pending is None:
+            await self._finish_scheduler_release(row, lease, eng, reason)
+            return
+        async with pending["recovery_lock"]:
+            with self._orphan_lock:
+                recovered = lid not in self._orphan_leases
+            if recovered and pending["lease"].get("fencing_token") == lease.get("fencing_token"):
+                # The overlapping drain already confirmed this lease ended.
+                state.pop("gpu_scheduler_lease", None)
+                state.pop("gpu_queue", None)
+                return
+            await self._finish_scheduler_release(row, lease, eng, reason)
+
+    async def _finish_scheduler_release(self, row, lease, eng, reason) -> None:
+        state = row["state"]
         lid = str(lease["lease_id"])
         ident = state.get("gpu_target_identity") if isinstance(state.get("gpu_target_identity"), dict) else {}
         proof = state.get("gpu_reclaim_proof") if isinstance(state.get("gpu_reclaim_proof"), dict) else None
