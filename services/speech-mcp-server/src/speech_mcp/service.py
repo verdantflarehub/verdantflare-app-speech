@@ -553,11 +553,12 @@ class Service:
         validate(action, values, quote=True)
         pid = values.get("project_id")
         if action == "rate_content":
-            await self.rating_target(p, values)
+            await self.rating_target(p, values, quote=True)
+        elif action == "create":
+            opened = await self.peers.open(p, pid, values["revision_id"], write=True)
+            resolve_inputs(opened, values)
         elif pid:
-            opened = await self.peers.open(p, pid, values.get("revision_id"), write=action == "create")
-            if action == "create":
-                resolve_inputs(opened, values)
+            await self.peers.budget_access(p, pid, values.get("revision_id"))
         if action in ("status", "result"):
             if "idempotency_key" in values:
                 row = await asyncio.to_thread(self.store.by_key, p, pid, values["idempotency_key"])
@@ -581,12 +582,15 @@ class Service:
                 "basis": basis, "status": "unknown" if items else "free",
                 "items": items, "reason": reason, "points": None}
 
-    async def rating_target(self, p, args):
+    async def rating_target(self, p, args, *, quote=False):
         pid = args["project_id"]
         match = await asyncio.to_thread(self.resolve_output, p, args["artifact_id"], pid)
         if not match or match[1]["mime"] not in ("audio/wav", "audio/x-wav"):
             raise TaskNotFound()
-        await self.authorize_rating(p, pid)
+        if quote:
+            await self.peers.budget_access(p, pid, write=True)
+        else:
+            await self.authorize_rating(p, pid)
         return match
 
     async def call(self, name, args, p):

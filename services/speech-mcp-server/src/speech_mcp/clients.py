@@ -1,4 +1,5 @@
 """Controlled internal clients. No caller URLs, redirects or user bearer forwarding."""
+from datetime import datetime
 import os
 import ssl
 from urllib.parse import urlencode, urlsplit
@@ -33,7 +34,7 @@ class Client:
     async def close(self):
         await self.http.aclose()
 
-    async def request(self, p, method, path, payload=None, data=None, mime="application/json", project_id=None, limit=4 << 20, extra_headers=None):
+    async def request(self, p, method, path, payload=None, data=None, mime="application/json", project_id=None, limit=4 << 20, extra_headers=None, verify_request=False):
         headers = {"Authorization": "Bearer " + self.token, "X-Organization-Id": p["organization_id"],
                    "X-User-Id": p["subject_id"], "X-Request-Id": p["request_id"], "Content-Type": mime}
         if project_id:
@@ -87,6 +88,8 @@ class Client:
                     if r.status_code == 404:
                         raise Failure("dependency_not_found", 404)
                     raise Failure("dependency_unavailable", 503, True)
+                if verify_request and (r.status_code != 200 or r.headers.get("X-Request-Id") != p["request_id"]):
+                    raise Failure("invalid_project_receipt", 502)
                 result = bytearray()
                 async for chunk in r.aiter_bytes():
                     result.extend(chunk)
@@ -161,6 +164,30 @@ class Peers:
         for c in (self.project, self.artifact, self.runtime, self.world, self.cosyvoice3_runtime):
             if c is not None:
                 await c.close()
+
+    async def budget_access(self, p, project_id, revision_id=None, *, write=False):
+        args = {"project_id": project_id}
+        if revision_id:
+            args["revision_id"] = revision_id
+        if write:
+            args["require_write"] = True
+        receipt = await self.project.json(
+            p, "POST", "/internal/v1/project/budget_access", args,
+            project_id=project_id, limit=65536, verify_request=True,
+        )
+        if not isinstance(receipt, dict):
+            raise Failure("invalid_project_receipt", 502)
+        try:
+            timestamp = datetime.fromisoformat(receipt.get("estimated_at"))
+        except (TypeError, ValueError):
+            raise Failure("invalid_project_receipt", 502) from None
+        basis = receipt.get("basis")
+        if (timestamp.tzinfo is None or not isinstance(basis, dict)
+                or type(basis.get("count")) is not int or basis.get("require_write") is not write
+                or receipt != {"tool": "project.open", "estimated_at": receipt["estimated_at"],
+                               "status": "free", "reason": None, "items": [], "points": None,
+                               "basis": {"operation": "open", "count": 1, "require_write": write}}):
+            raise Failure("invalid_project_receipt", 502)
 
     async def open(self, p, project_id, revision_id=None, write=False):
         args = {"project_id": project_id}

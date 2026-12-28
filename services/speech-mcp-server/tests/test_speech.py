@@ -387,7 +387,45 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             response = await c.post("/mcp", json=body, headers=headers)
             quote = response.json()["result"]["structuredContent"]
             self.assertEqual((quote["status"], quote["items"]), ("free", []))
-            self.peers.open.assert_awaited_once_with(self.p, values["project_id"], None, write=False)
+            self.peers.open.assert_not_awaited()
+            self.peers.budget_access.assert_awaited_once_with(self.p, values["project_id"], None)
+
+    async def test_budget_project_receipt(self):
+        pid, rev = self.req["project_id"], self.req["revision_id"]
+        principal = dict(self.p, request_id=new_id())
+        reply = {"tool": "project.open", "estimated_at": "2026-12-29T03:01:00Z",
+                 "status": "free", "items": [], "points": None, "reason": None}
+        rid = principal["request_id"]
+        calls = []
+
+        def handle(req):
+            self.assertEqual(req.url.path, "/internal/v1/project/budget_access")
+            self.assertEqual(req.headers["X-Project-Id"], pid)
+            calls.append(json.loads(req.content))
+            return httpx.Response(200, json=reply, headers={"X-Request-Id": rid})
+
+        project = Client("https://project", "fake", transport=httpx.MockTransport(handle))
+        peers = Peers(project, None, None)
+        try:
+            for write in (False, True):
+                basis = {"count": 1, "operation": "open", "require_write": write}
+                reply["basis"] = basis
+                await peers.budget_access(principal, pid, rev, write=write)
+                expected = {"project_id": pid, "revision_id": rev}
+                if write:
+                    expected["require_write"] = True
+                self.assertEqual(calls[-1], expected)
+                for bad in (dict(basis, require_write=not write), dict(basis, count=True),
+                            dict(basis, require_write=int(write)), {}, None):
+                    reply["basis"] = bad
+                    with self.assertRaisesRegex(Failure, "invalid_project_receipt"):
+                        await peers.budget_access(principal, pid, rev, write=write)
+            reply["basis"] = basis
+            rid = new_id()
+            with self.assertRaisesRegex(Failure, "invalid_project_receipt"):
+                await peers.budget_access(principal, pid, write=True)
+        finally:
+            await project.close()
 
     async def test_budget_metadata_operations_do_not_mutate_task(self):
         original = copy.deepcopy(self.row)
@@ -399,6 +437,9 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         ]:
             result = await self.svc.call("speech.budget", {"tool": "speech." + action, "arguments": values}, self.p)
             self.assertEqual(result["status"], "free")
+        self.peers.open.assert_not_awaited()
+        self.assertEqual(self.peers.budget_access.await_count, 3)
+        self.peers.budget_access.assert_any_await(self.p, pid, self.req["revision_id"])
         self.assertEqual(original, self.row)
         self.assertEqual(self.store.saves, 0)
         self.peers.runtime.json.assert_not_awaited()

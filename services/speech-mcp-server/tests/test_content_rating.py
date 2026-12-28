@@ -268,6 +268,8 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
         args = dict(project_id=self.project_id, artifact_id=fixed, rating="nsfw", reason="test")
         quote = {"tool": "speech.rate_content", "arguments": args}
         self.assertEqual((await self.svc.call("speech.budget", quote, self.p))["status"], "free")
+        self.peers.budget_access.assert_awaited_once_with(self.p, self.project_id, write=True)
+        self.peers.open.assert_not_awaited()
         for patch in ({"task_id": self.row_gen["task_id"]}, {"content_ref": self.ref_gen},
                       {"version_id": self.ref_gen["version_id"]}, {"artifact_id": self.ref_gen["artifact_id"]},
                       {"artifact_id": "vfa1_" + self.ref_gen["artifact_id"]}, {"project_id": new_id()}):
