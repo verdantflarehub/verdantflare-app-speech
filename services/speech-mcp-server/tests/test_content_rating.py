@@ -499,6 +499,26 @@ class TestSpeechMcpAndHttpContentRating(unittest.IsolatedAsyncioTestCase):
             marked_list = await self.svc.call("speech.list", {"project_id": self.project_id}, self.p)
             self.assertEqual(marked_list["total"], 1)
 
+    async def test_organization_detail_only_exposes_finished_audio(self):
+        from speech_mcp.dashboard import DashboardAPI
+        api = DashboardAPI(self.svc)
+        peer = dict(self.p, subject_id=new_id())
+        row = self.row_gen
+        row["state"]["profile"]["label"] = "private-voice"
+        row["request"]["emotion_reference"] = {"name": "private-emotion"}
+        row["state"]["outputs"].append(dict(row["state"]["outputs"][0], name="report.json", mime="application/json"))
+        row["state"]["review_note"] = "private-note"
+        listing = await api.query_tasks(peer)
+        self.assertEqual(listing["total"], (await api.task_stats(peer))["total"])
+        detail = await api.task_detail(peer, row["task_id"])
+        self.assertFalse(detail["can_write"])
+        self.assertEqual([item["name"] for item in detail["task"]["outputs"]], ["original.wav", "editing.wav"])
+        self.assertEqual(detail["task"]["outputs"][1]["artifact_id"], "vfa1_" + self.ref_gen["version_id"])
+        self.assertNotIn("private-", str((listing, detail)))
+        self.assertNotIn(row["request"]["voice_profile"]["version_id"], str(detail))
+        self.peers.task_output_content.assert_not_awaited()
+        self.assertEqual((await api.query_tasks(dict(peer, organization_id=new_id())))["total"], 0)
+
     async def test_dashboard_card_actions_title_rating_and_delete(self) -> None:
         headers = {
             "Authorization": f"Bearer {self.token}",

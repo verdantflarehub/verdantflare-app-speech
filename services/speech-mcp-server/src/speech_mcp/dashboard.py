@@ -11,6 +11,7 @@ from .domain import (
     TaskNotFound,
     build_text_record,
     check_take_staleness,
+    output_receipt,
     public,
     strict_json,
     validate,
@@ -62,10 +63,10 @@ def _build_take_positions(rows):
     return positions
 
 
-def summarize_row(row, take_index=1, take_count=1, ui_fields=None):
+def summarize_row(row, take_index=1, take_count=1, ui_fields=None, *, shared=False):
     req = row.get("request") or {}
     state = row.get("state") or {}
-    profile = state.get("profile") or {}
+    profile = {} if shared else state.get("profile") or {}
     report = state.get("report") or {}
     voice_src_obj = state.get("voice_source") or {}
     voice_kind = voice_src_obj.get("kind") or ("world" if "world_voice" in req else "project_candidate")
@@ -194,7 +195,7 @@ class DashboardAPI:
             summarize_row(
                 r,
                 *positions.get(r["task_id"], (1, 1)),
-                ui_fields=self.service.row_ui_fields(r, can_write=self._own(p, r)),
+                ui_fields=self.service.row_ui_fields(r, can_write=self._own(p, r)), shared=not self._own(p, r),
             )
             for r in rows
         ]
@@ -238,7 +239,7 @@ class DashboardAPI:
             summarize_row(
                 r,
                 *positions.get(r["task_id"], (1, 1)),
-                ui_fields=self.service.row_ui_fields(r, can_write=self._own(p, r)),
+                ui_fields=self.service.row_ui_fields(r, can_write=self._own(p, r)), shared=not self._own(p, r),
             )
             for r in rows
         ]
@@ -338,12 +339,28 @@ class DashboardAPI:
         if not include_nsfw and self.service.is_row_nsfw(row):
             raise TaskNotFound("task_not_found", 404)
         opened = await self.peers.open(p, row["project_id"], write=False)
-        can_write = self._own(p, row) and bool(opened.get("can_write", False))
+        if not self._own(p, row):
+            # A shared take can be played without loading the report, voice
+            # profile, reference clips, private notes or synthesis parameters.
+            ui = self.service.row_ui_fields(row, can_write=False)
+            summary = summarize_row(row, ui_fields=ui, shared=True)
+            task = {key: row[key] for key in ("task_id", "project_id", "status", "phase")}
+            if row["status"] == "succeeded":
+                task["runtime_task_id"] = row["state"].get("runtime_task_id")
+                task["outputs"] = [
+                    output_receipt(item) for item in row["state"]["outputs"]
+                    if item["name"] in ("original.wav", "editing.wav") and item["mime"] == "audio/wav"
+                ]
+            return {
+                "task_id": task_id, "title": summary["title"], "summary": summary,
+                "task": task, "takes": [summary], "can_write": False, **ui,
+                "request": {"text": summary["text"]}, "text": build_text_record(summary["text"]),
+            }
+        can_write = bool(opened.get("can_write", False))
         req = row.get("request") or {}
         state = row.get("state") or {}
         utterance_id = req.get("utterance_id") or "U01"
-        siblings = (await asyncio.to_thread(self.store.utterance_takes, p, row["project_id"], utterance_id)
-                    if self._own(p, row) else [row])
+        siblings = await asyncio.to_thread(self.store.utterance_takes, p, row["project_id"], utterance_id)
         siblings = [s for s in siblings if include_nsfw or not self.service.is_row_nsfw(s)]
         if not siblings:
             siblings = [row]
