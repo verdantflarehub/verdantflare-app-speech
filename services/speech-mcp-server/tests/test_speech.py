@@ -346,11 +346,14 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(result["points"])
             self.assertNotIn("第一句", canonical(result))
             self.assertNotIn(self.req["project_id"], canonical(result))
-            self.peers.open.assert_awaited_with(self.p, args["project_id"], args["revision_id"], write=True)
+            self.peers.budget_access.assert_awaited_with(
+                self.p, args["project_id"], args["revision_id"], write=True,
+                speech_inputs={"voice_profile": args["voice_profile"]})
+        self.peers.open.assert_not_awaited()
         self.peers.profile.assert_not_awaited()
         self.peers.content.assert_not_awaited()
         self.peers.runtime.json.assert_not_awaited()
-        self.peers.open.side_effect = Failure("forbidden", 403)
+        self.peers.budget_access.side_effect = Failure("forbidden", 403)
         with self.assertRaisesRegex(Failure, "forbidden"):
             await self.svc.call("speech.budget", {"tool": "speech.create", "arguments": args}, self.p)
 
@@ -390,6 +393,25 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             self.peers.open.assert_not_awaited()
             self.peers.budget_access.assert_awaited_once_with(self.p, values["project_id"], None)
 
+    async def test_budget_world_fixed_inputs_only(self):
+        args = fixed_request(self.req)
+        del args["voice_profile"]
+        voice = {"asset_id": new_id(), "version_id": new_id()}
+        args.update(world_voice=voice, script_ref="vfa1_" + new_id(), lexicon_ref="vfa1_" + new_id(),
+                    emotion_reference={"artifact_id": "vfa1_" + new_id(), "alpha": 0.5})
+        query = {"tool": "speech.create", "arguments": args}
+        await self.svc.call("speech.budget", query, self.p)
+        self.peers.budget_access.assert_awaited_once_with(
+            self.p, args["project_id"], args["revision_id"], write=True,
+            speech_inputs={"world_voice": {"asset_id": voice["asset_id"], "asset_version_id": voice["version_id"]},
+                           "script_ref": args["script_ref"], "lexicon_ref": args["lexicon_ref"],
+                           "emotion_artifact_id": args["emotion_reference"]["artifact_id"]})
+        voice["asset_version_id"] = new_id()
+        with self.assertRaises(Failure):
+            await self.svc.call("speech.budget", query, self.p)
+        self.peers.budget_access.assert_awaited_once()
+        self.peers.open.assert_not_awaited()
+
     async def test_budget_project_receipt(self):
         pid, rev = self.req["project_id"], self.req["revision_id"]
         principal = dict(self.p, request_id=new_id())
@@ -402,6 +424,8 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(req.url.path, "/internal/v1/project/budget_access")
             self.assertEqual(req.headers["X-Project-Id"], pid)
             calls.append(json.loads(req.content))
+            if reply is None:
+                return httpx.Response(400)
             return httpx.Response(200, json=reply, headers={"X-Request-Id": rid})
 
         project = Client("https://project", "fake", transport=httpx.MockTransport(handle))
@@ -420,10 +444,23 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
                     reply["basis"] = bad
                     with self.assertRaisesRegex(Failure, "invalid_project_receipt"):
                         await peers.budget_access(principal, pid, rev, write=write)
+            inputs = {"voice_profile": "vfa1_" + new_id()}
+            for bad in (basis, dict(basis, speech_inputs_checked=1), dict(basis, speech_inputs_checked=False)):
+                reply["basis"] = bad
+                with self.assertRaisesRegex(Failure, "invalid_project_receipt"):
+                    await peers.budget_access(principal, pid, rev, write=True, speech_inputs=inputs)
+            reply["basis"] = dict(basis, speech_inputs_checked=True)
+            await peers.budget_access(principal, pid, rev, write=True, speech_inputs=inputs)
+            self.assertEqual(calls[-1], dict(expected, speech_inputs=inputs))
             reply["basis"] = basis
             rid = new_id()
             with self.assertRaisesRegex(Failure, "invalid_project_receipt"):
                 await peers.budget_access(principal, pid, write=True)
+            reply = None
+            before = len(calls)
+            with self.assertRaisesRegex(Failure, "dependency_unavailable"):
+                await peers.budget_access(principal, pid, rev, write=True, speech_inputs=inputs)
+            self.assertEqual(len(calls), before + 1)
         finally:
             await project.close()
 

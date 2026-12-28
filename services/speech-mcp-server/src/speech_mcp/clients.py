@@ -47,6 +47,8 @@ class Client:
             data = canonical(payload).encode()
         try:
             async with self.http.stream(method, self.base + path, headers=headers, content=data) as r:
+                if verify_request and r.status_code in (400, 413, 415, 422):
+                    raise Failure("dependency_rejected_input", 400)
                 if r.status_code >= 300:
                     if r.status_code in (401, 403):
                         raw_auth = bytearray()
@@ -165,16 +167,29 @@ class Peers:
             if c is not None:
                 await c.close()
 
-    async def budget_access(self, p, project_id, revision_id=None, *, write=False):
+    async def budget_access(self, p, project_id, revision_id=None, *, write=False, speech_inputs=None):
         args = {"project_id": project_id}
         if revision_id:
             args["revision_id"] = revision_id
         if write:
             args["require_write"] = True
-        receipt = await self.project.json(
-            p, "POST", "/internal/v1/project/budget_access", args,
-            project_id=project_id, limit=65536, verify_request=True,
-        )
+        expected = {"operation": "open", "count": 1, "require_write": write}
+        if speech_inputs is not None:
+            if not (write and revision_id and speech_inputs):
+                raise Failure("invalid_speech_inputs")
+            args["speech_inputs"] = speech_inputs
+            expected["speech_inputs_checked"] = True
+        try:
+            receipt = await self.project.json(
+                p, "POST", "/internal/v1/project/budget_access", args,
+                project_id=project_id, limit=65536, verify_request=True,
+            )
+        except Failure as exc:
+            # Older Project versions reject the additional selection. Never
+            # retry by opening a manifest or dropping the reference checks.
+            if speech_inputs is not None and exc.code == "dependency_rejected_input":
+                raise Failure("dependency_unavailable", 503, True) from None
+            raise
         if not isinstance(receipt, dict):
             raise Failure("invalid_project_receipt", 502)
         try:
@@ -184,9 +199,10 @@ class Peers:
         basis = receipt.get("basis")
         if (timestamp.tzinfo is None or not isinstance(basis, dict)
                 or type(basis.get("count")) is not int or basis.get("require_write") is not write
+                or (speech_inputs is not None and basis.get("speech_inputs_checked") is not True)
                 or receipt != {"tool": "project.open", "estimated_at": receipt["estimated_at"],
                                "status": "free", "reason": None, "items": [], "points": None,
-                               "basis": {"operation": "open", "count": 1, "require_write": write}}):
+                               "basis": expected}):
             raise Failure("invalid_project_receipt", 502)
 
     async def open(self, p, project_id, revision_id=None, write=False):

@@ -555,8 +555,16 @@ class Service:
         if action == "rate_content":
             await self.rating_target(p, values, quote=True)
         elif action == "create":
-            opened = await self.peers.open(p, pid, values["revision_id"], write=True)
-            resolve_inputs(opened, values)
+            inputs = {key: values[key] for key in ("voice_profile", "script_ref", "lexicon_ref") if key in values}
+            if "emotion_reference" in values:
+                inputs["emotion_artifact_id"] = values["emotion_reference"]["artifact_id"]
+            if "world_voice" in values:
+                world = values["world_voice"]
+                versions = {world[k] for k in ("version_id", "asset_version_id") if k in world}
+                if len(versions) != 1:
+                    raise Failure("reference_outside_revision", 403)
+                inputs["world_voice"] = {"asset_id": world["asset_id"], "asset_version_id": versions.pop()}
+            await self.peers.budget_access(p, pid, values["revision_id"], write=True, speech_inputs=inputs)
         elif pid:
             await self.peers.budget_access(p, pid, values.get("revision_id"))
         if action in ("status", "result"):
