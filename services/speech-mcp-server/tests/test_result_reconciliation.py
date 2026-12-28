@@ -31,11 +31,64 @@ class ResultReconciliationTest(unittest.IsolatedAsyncioTestCase):
                                     release=Mock())
         store = MemoryStore(row)
         store.renew = Mock()
-        with patch("speech_mcp.worker.threading.Thread.start"):
-            worker = Worker(SimpleNamespace(store=store, peers=peers,
-                                            gpu=SimpleNamespace(enabled=False), scheduler=scheduler))
+        worker = Worker(SimpleNamespace(store=store, peers=peers,
+                                        gpu=SimpleNamespace(enabled=False), scheduler=scheduler))
         worker._ensure_gpu = AsyncMock(side_effect=Failure("waiting_gpu_lease", 503, True))
         return worker, row, response
+
+    async def test_idle_probe_shares_poll_loop_and_stops_with_worker(self):
+        worker, row, _ = self.make_worker()
+        worker.reconcile_startup_leases = AsyncMock()
+        worker.scheduler.flush_pending_releases = Mock()
+        worker.store.claim = Mock(return_value=row)
+        worker.gpu = SimpleNamespace(scale_enabled=True, replicas_for=lambda: 1,
+                                     deployment_pods=lambda: ["pod"], stop_deployment_and_wait=Mock())
+        lease = dict(row["state"]["gpu_scheduler_lease"], state="reclaiming", pod_uid="pod")
+        worker._register_orphan_lease(lease, task_id=row["task_id"], runtime_task_id=row["state"]["runtime_task_id"])
+        polled = asyncio.Event()
+        ready = asyncio.Event()
+        probes = []
+        waits = []
+        loops = []
+
+        async def tick(delay):
+            waits.append(delay)
+            if len(waits) > 1:
+                await asyncio.Event().wait()
+
+        async def probe(method, path, **kwargs):
+            probes.append(asyncio.current_task())
+            loops.append(asyncio.get_running_loop())
+            ready.set()
+            await asyncio.Event().wait()
+
+        async def poll(task):
+            await ready.wait()
+            loops.append(asyncio.get_running_loop())
+            await worker.step(task)
+            polled.set()
+            await asyncio.Event().wait()
+
+        worker.peers.runtime.request_status_json = AsyncMock(side_effect=probe)
+        worker.process = poll
+        with patch("speech_mcp.worker.asyncio.sleep", new=tick):
+            running = asyncio.create_task(worker.run())
+            try:
+                await asyncio.wait_for(polled.wait(), timeout=3)
+            finally:
+                running.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await running
+        self.assertEqual(waits, [30])
+        self.assertEqual(loops, [asyncio.get_running_loop()] * 2)
+        self.assertTrue(probes[0].cancelled())
+        self.assertEqual(worker.peers.runtime.request_status_json.await_args.args, ("GET", "/health"))
+        self.assertEqual(worker.peers.runtime.json.await_args.args[1:],
+                         ("GET", "/v1/tasks/" + row["state"]["runtime_task_id"]))
+        worker.gpu.stop_deployment_and_wait.assert_not_called()
+        worker.scheduler.flush_pending_releases.assert_called_once()
+        worker.scheduler.acquire.assert_not_called()
+        self.assertEqual(row["phase"], "archive")
 
     async def test_orphan_recovery_keeps_the_last_result_available_until_archived(self):
         for phase in ("inference", "archive"):

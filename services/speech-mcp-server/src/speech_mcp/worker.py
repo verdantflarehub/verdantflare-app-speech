@@ -135,10 +135,8 @@ class Worker:
         self._orphan_lock = threading.RLock()
         self._orphan_leases: dict[str, dict] = {}
         self._scheduler_idle_since: float | None = None
-        if getattr(self.gpu, "enabled", False) or self.scheduler.enabled or self._scale_enabled():
-            if getattr(self.gpu, "enabled", False):
-                self.gpu.activity = self.store.gpu_active
-            threading.Thread(target=self._idle, name="speech-gpu-idle", daemon=True).start()
+        if getattr(self.gpu, "enabled", False):
+            self.gpu.activity = self.store.gpu_active
 
     def _scale_enabled(self) -> bool:
         return bool(getattr(self.gpu, "scale_enabled", False))
@@ -193,21 +191,21 @@ class Worker:
         with self._orphan_lock:
             self._orphan_leases.pop(str(lease_id or "").strip(), None)
 
-    def _idle(self):
+    async def _idle(self):
         while True:
-            time.sleep(30)
+            await asyncio.sleep(30)
             if self.scheduler.enabled:
                 try:
-                    self.scheduler.flush_pending_releases()
+                    await asyncio.to_thread(self.scheduler.flush_pending_releases)
                 except Exception:
                     log.error("speech_scheduler_pending_release_flush_failed")
                 try:
-                    asyncio.run(self._reconcile_scheduler_idle())
+                    await self._reconcile_scheduler_idle()
                 except Exception:
                     log.warning("speech_scheduler_idle_reconcile_deferred")
             elif getattr(self.gpu, "enabled", False):
                 try:
-                    self.gpu.reconcile()
+                    await asyncio.to_thread(self.gpu.reconcile)
                 except Exception:
                     log.error("speech_gpu_idle_scale_failed")
 
@@ -690,6 +688,19 @@ class Worker:
             with contextlib.suppress(Exception):
                 await self.reconcile_startup_leases()
             self._last_pending_flush = time.monotonic()
+        # Idle probes and task polling share the runtime HTTP connection pool.
+        # Keep them on its owning loop and stop probes before peers.close().
+        idle = None
+        if getattr(self.gpu, "enabled", False) or self.scheduler.enabled or self._scale_enabled():
+            idle = asyncio.create_task(self._idle(), name="speech-gpu-idle")
+        try:
+            await self._run_tasks()
+        finally:
+            if idle is not None:
+                idle.cancel()
+                await asyncio.gather(idle, return_exceptions=True)
+
+    async def _run_tasks(self):
         while True:
             row = None
             try:
