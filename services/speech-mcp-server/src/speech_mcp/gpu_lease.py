@@ -1123,17 +1123,29 @@ class SchedulerLeaseClient:
             return self._request("GET", f"/internal/v1/gpu-scheduler/leases/{lease_id}", lease_id=lease_id)
         except SchedulerError as exc:
             if exc.status_code == 404 and self.operator_lease_proxies:
+                unresolved = None
                 for cand_holder in self.operator_lease_proxies:
-                    with contextlib.suppress(SchedulerError):
+                    try:
                         return self._request(
                             "GET",
                             f"/internal/v1/gpu-scheduler/leases/{lease_id}",
                             holder_app_id=cand_holder,
                             lease_id=lease_id,
                         )
+                    except SchedulerError as error:
+                        if error.status_code != 404:
+                            unresolved = error
+                if unresolved is not None:
+                    raise unresolved
             raise
 
     def list_own_leases(self) -> list[dict]:
+        return self._list_own_leases(require_complete=False)
+
+    def list_leases_for_idle_check(self) -> list[dict]:
+        return self._list_own_leases(require_complete=True)
+
+    def _list_own_leases(self, *, require_complete: bool) -> list[dict]:
         if not self.enabled:
             return []
         holders = list(self.operator_lease_proxies.keys()) if self.operator_lease_proxies else [self.holder_app_id]
@@ -1148,21 +1160,22 @@ class SchedulerLeaseClient:
                     f"/internal/v1/gpu-scheduler/leases?{query}",
                     holder_app_id=target_holder,
                 )
-            except Exception:
-                continue
-            if resp.status_code >= 400:
-                continue
-            try:
+                if not 200 <= resp.status_code < 300:
+                    raise SchedulerError("LEASE_LIST_UNAVAILABLE", status_code=503)
                 data = resp.json() if resp.content else {}
-            except ValueError:
-                continue
-            items = data
-            if isinstance(data, dict):
-                items = data.get("leases") if isinstance(data.get("leases"), list) else data.get("items")
-            if not isinstance(items, list):
+                items = data
+                if isinstance(data, dict):
+                    items = data.get("leases") if isinstance(data.get("leases"), list) else data.get("items")
+                if not isinstance(items, list):
+                    raise ValueError("missing lease list")
+            except Exception as exc:
+                if require_complete:
+                    raise SchedulerError("LEASE_LIST_INCOMPLETE", status_code=503) from exc
                 continue
             for item in items:
                 lid = str(item.get("lease_id") or "").strip() if isinstance(item, dict) else ""
+                if require_complete and (not lid or not str(item.get("state") or "").strip()):
+                    raise SchedulerError("LEASE_LIST_INCOMPLETE", status_code=503)
                 if not lid or lid in seen:
                     continue
                 holder = str(item.get("holder_app_id") or "").strip()
@@ -1170,7 +1183,7 @@ class SchedulerLeaseClient:
                     continue
                 self._remember_lease_holder(item, target_holder)
                 state = str(item.get("state") or "").strip().lower()
-                if state in unsettled:
+                if state in unsettled or (require_complete and state not in {"released", "expired"}):
                     seen.add(lid)
                     out.append(dict(item, holder_app_id=target_holder))
         return out

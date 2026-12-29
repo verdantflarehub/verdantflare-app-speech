@@ -82,6 +82,18 @@ def _has_concrete_identity(ident: object) -> bool:
     return True
 
 
+def _matches_lease_snapshot(snapshot, lid, lease, identity) -> bool:
+    if not isinstance(snapshot, dict) or snapshot.get("lease_id") != lid:
+        return False
+    state = str(snapshot.get("state") or "").strip().lower()
+    if state in {"released", "expired"}:
+        return True
+    return bool(state) and all(
+        not bound or snapshot.get("pod_uid") == bound
+        for bound in (lease.get("pod_uid"), identity.get("pod_uid"))
+    )
+
+
 def _reports_no_active_tasks(report: object) -> bool:
     count = report.get("active_tasks") if isinstance(report, dict) else None
     return type(count) is int and count == 0
@@ -173,6 +185,7 @@ class Worker:
         principal: dict | None = None,
         project_id: str | None = None,
         engine: str = "indextts2",
+        requires_refresh: bool = False,
     ) -> None:
         lid = str(lease.get("lease_id") or "").strip()
         if not lid:
@@ -180,6 +193,7 @@ class Worker:
         with self._orphan_lock:
             self._orphan_leases[lid] = {
                 "recovery_lock": asyncio.Lock(),
+                "requires_refresh": requires_refresh,
                 "lease": dict(lease),
                 "target_identity": dict(target_identity) if isinstance(target_identity, dict) else {},
                 "reclaim_proof": dict(reclaim_proof) if isinstance(reclaim_proof, dict) else None,
@@ -284,69 +298,50 @@ class Worker:
                 row.get("status") in {"pending", "running"}
                 and row.get("phase") in {"reference", "loading_model", "submit", "inference", "archive"}
             )
-            if is_active_task:
-                live = remote_by_id.get(lid)
-                if live is None and hasattr(self.scheduler, "get_lease"):
-                    try:
-                        live = await asyncio.to_thread(self.scheduler.get_lease, lid)
-                    except SchedulerError as exc:
-                        if exc.status_code == 404:
-                            live = {"lease_id": lid, "state": "expired"}
-                        else:
-                            live = lease
-                    except Exception:
-                        live = lease
-                lstate = str((live or {}).get("state") or "").strip().lower()
+            identity = state.get("gpu_target_identity")
+            identity = identity if isinstance(identity, dict) else {}
+            live = remote_by_id.get(lid)
+            if live is None and is_active_task and hasattr(self.scheduler, "get_lease"):
+                try:
+                    live = await asyncio.to_thread(self.scheduler.get_lease, lid)
+                except SchedulerError as exc:
+                    if exc.status_code == 404:
+                        live = {"lease_id": lid, "state": "expired"}
+                except Exception:
+                    pass
+            elif live is None:
+                live = lease
+
+            # Keep the durable binding until the scheduler confirms this exact receiver.
+            matched = _matches_lease_snapshot(live, lid, lease, identity)
+            if is_active_task and matched:
+                lstate = str(live["state"]).strip().lower()
                 if lstate in {"released", "expired"}:
                     await self._clear_terminal_task_lease(str(row.get("task_id") or ""), lid)
                     continue
-                if lstate in {"reclaiming", "reconciling", "quarantined"}:
-                    orphan_entries[lid] = {
-                        "lease": dict(live or lease),
-                        "target_identity": state.get("gpu_target_identity") if isinstance(state.get("gpu_target_identity"), dict) else {},
-                        "reclaim_proof": state.get("gpu_reclaim_proof") if isinstance(state.get("gpu_reclaim_proof"), dict) else None,
-                        "runtime_task_id": str(state.get("runtime_task_id") or ""),
-                        "task_id": str(row.get("task_id") or ""),
-                        "principal": row.get("principal") if isinstance(row.get("principal"), dict) else None,
-                        "project_id": row.get("project_id"),
-                    }
-                    continue
-                if is_lease_granted(live) and hasattr(self.scheduler, "heartbeat"):
+                if lstate not in {"reclaiming", "reconciling", "quarantined"}:
                     try:
-                        await asyncio.to_thread(
-                            self.scheduler.heartbeat,
-                            lid,
-                            int((live or lease).get("fencing_token") or 0),
-                        )
+                        if is_lease_granted(live) and hasattr(self.scheduler, "heartbeat"):
+                            await asyncio.to_thread(self.scheduler.heartbeat, lid, int(live.get("fencing_token") or 0))
                     except Exception:
-                        orphan_entries[lid] = {
-                            "lease": dict(live or lease),
-                            "target_identity": state.get("gpu_target_identity") if isinstance(state.get("gpu_target_identity"), dict) else {},
-                            "reclaim_proof": state.get("gpu_reclaim_proof") if isinstance(state.get("gpu_reclaim_proof"), dict) else None,
-                            "runtime_task_id": str(state.get("runtime_task_id") or ""),
-                            "task_id": str(row.get("task_id") or ""),
-                            "principal": row.get("principal") if isinstance(row.get("principal"), dict) else None,
-                            "project_id": row.get("project_id"),
-                        }
+                        pass  # Defer to the same guarded recovery as a reclaiming lease.
+                    else:
+                        adopted_ids.add(lid)
+                        adopted.append(lid)
+                        log.info("speech_startup_lease_adopted task_id=%s lease_id=%s phase=%s",
+                                 row.get("task_id"), lid, row.get("phase"))
                         continue
-                adopted_ids.add(lid)
-                adopted.append(lid)
-                log.info(
-                    "speech_startup_lease_adopted task_id=%s lease_id=%s phase=%s",
-                    row.get("task_id"),
-                    lid,
-                    row.get("phase"),
-                )
-            else:
-                orphan_entries[lid] = {
-                    "lease": remote_by_id.get(lid) or dict(lease),
-                    "target_identity": state.get("gpu_target_identity") if isinstance(state.get("gpu_target_identity"), dict) else {},
-                    "reclaim_proof": state.get("gpu_reclaim_proof") if isinstance(state.get("gpu_reclaim_proof"), dict) else None,
-                    "runtime_task_id": str(state.get("runtime_task_id") or ""),
-                    "task_id": str(row.get("task_id") or ""),
-                    "principal": row.get("principal") if isinstance(row.get("principal"), dict) else None,
-                    "project_id": row.get("project_id"),
-                }
+
+            orphan_entries[lid] = {
+                "lease": dict(live if matched else lease),
+                "requires_refresh": not matched,
+                "target_identity": identity,
+                "reclaim_proof": state.get("gpu_reclaim_proof") if isinstance(state.get("gpu_reclaim_proof"), dict) else None,
+                "runtime_task_id": str(state.get("runtime_task_id") or ""),
+                "task_id": str(row.get("task_id") or ""),
+                "principal": row.get("principal") if isinstance(row.get("principal"), dict) else None,
+                "project_id": row.get("project_id"),
+            }
 
         for lid, rlease in remote_by_id.items():
             if lid in adopted_ids or lid in orphan_entries:
@@ -380,6 +375,7 @@ class Worker:
                 principal=info["principal"],
                 project_id=info["project_id"],
                 engine=engine,
+                requires_refresh=info.get("requires_refresh", False),
             )
 
         for lid in orphan_entries:
@@ -456,20 +452,16 @@ class Worker:
                 if self._orphan_leases.get(lid) is not info:
                     return False
             live_lease = dict(info["lease"])
+            if info.get("requires_refresh") and not hasattr(self.scheduler, "get_lease"):
+                return False
             if hasattr(self.scheduler, "get_lease"):
+                info["requires_refresh"] = True
                 try:
                     fetched = await asyncio.to_thread(self.scheduler.get_lease, lid)
-                    if not isinstance(fetched, dict) or fetched.get("lease_id") != lid:
+                    if not _matches_lease_snapshot(fetched, lid, live_lease, info["target_identity"]):
                         return False
-                    state = str(fetched.get("state") or "").strip().lower()
-                    if not state:
-                        return False
-                    if state not in {"released", "expired"}:
-                        # A partial refresh must not turn a bound receiver into a cold-start abort.
-                        bound = live_lease.get("pod_uid") or info["target_identity"].get("pod_uid")
-                        if bound and fetched.get("pod_uid") != bound:
-                            return False
                     live_lease = fetched
+                    info["requires_refresh"] = False
                 except SchedulerError as exc:
                     if exc.status_code != 404:
                         return False
@@ -582,12 +574,19 @@ class Worker:
                 if lstate in {"queued", "leased", "running", "granted", "draining"}:
                     return True
         if hasattr(self.scheduler, "list_own_leases"):
-            for item in self.scheduler.list_own_leases():
+            lookup = self.scheduler.list_own_leases
+            if _has_custom_attr(self.scheduler, "list_leases_for_idle_check"):
+                lookup = self.scheduler.list_leases_for_idle_check
+            try:
+                leases = lookup()
+            except SchedulerError:
+                return True  # A partial inventory cannot establish idleness.
+            for item in leases:
                 lid = str(item.get("lease_id") or "").strip()
                 if not lid or lid == excl or lid in orphan_ids:
                     continue
                 lstate = str(item.get("state") or "").strip().lower()
-                if lstate in {"queued", "leased", "running", "granted", "draining"}:
+                if lstate not in {"released", "expired"}:
                     return True
         return False
 
@@ -1436,6 +1435,8 @@ class Worker:
                 state.pop("gpu_scheduler_lease", None)
                 state.pop("gpu_queue", None)
                 return
+            if pending.get("requires_refresh"):
+                return  # The next drain must resolve the conflicting snapshot first.
             await self._finish_scheduler_release(row, lease, eng, reason)
 
     async def _finish_scheduler_release(self, row, lease, eng, reason) -> None:

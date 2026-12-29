@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from speech_mcp.domain import Failure, new_id
-from speech_mcp.gpu_lease import SchedulerLeaseClient
+from speech_mcp.gpu_lease import SchedulerError, SchedulerLeaseClient
 from speech_mcp.worker import Worker
 from test_speech import MemoryStore, fixture
 
@@ -146,6 +146,70 @@ class ResultReconciliationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(worker._orphan_leases)
                 if "archive" in (first, second):
                     self.assertNotIn("gpu_scheduler_lease", row["state"])
+
+    def test_partial_proxy_inventory_cannot_prove_idle(self):
+        worker, _, _ = self.make_worker()
+        worker.store.rows.clear()
+        worker.scheduler = SchedulerLeaseClient(enabled=True, operator_lease_proxies={
+            "speech-indextts2": "http://unused", "speech-cosyvoice3": "http://unused"})
+
+        def reply(data, status=200):
+            response = Mock(status_code=status, content=b"json")
+            response.json.return_value = data
+            return response
+
+        for bad in (TimeoutError(), reply([], 503), reply({}), reply([{}]), reply([{"lease_id": "a"}])):
+            with patch.object(worker.scheduler, "_request_raw", side_effect=[reply([]), bad]):
+                self.assertTrue(worker._has_other_active_scheduler_leases())
+        with patch.object(worker.scheduler, "_request_raw", side_effect=[reply([]), reply({"leases": []})]):
+            self.assertFalse(worker._has_other_active_scheduler_leases())
+        for state in ("releasing", "legacy_acquired", "reconciling", "quarantined", "future"):
+            snapshot = reply([{"lease_id": "other", "state": state}])
+            with patch.object(worker.scheduler, "_request_raw", side_effect=[snapshot, reply([])]):
+                self.assertTrue(worker._has_other_active_scheduler_leases())
+        known = {"lease_id": "known", "state": "reclaiming"}
+        with patch.object(worker.scheduler, "_request_raw", side_effect=[reply([known]), TimeoutError()]):
+            self.assertEqual(worker.scheduler.list_own_leases()[0]["lease_id"], "known")
+
+    def test_proxy_lookup_requires_conclusive_absence(self):
+        client = SchedulerLeaseClient(enabled=True, operator_lease_proxies={
+            "speech-indextts2": "http://unused", "speech-cosyvoice3": "http://unused"})
+        missing = SchedulerError("missing", status_code=404)
+        outage = SchedulerError("unavailable", status_code=503)
+        for replies, expected in (([missing, missing, missing], 404),
+                                  ([missing, outage, missing], 503),
+                                  ([missing, missing, outage], 503)):
+            with patch.object(client, "_request", side_effect=replies), self.assertRaises(SchedulerError) as error:
+                client.get_lease("original")
+            self.assertEqual(error.exception.status_code, expected)
+        live = {"lease_id": "original", "state": "running"}
+        with patch.object(client, "_request", side_effect=[missing, outage, live]):
+            self.assertEqual(client.get_lease("original"), live)
+
+    async def test_startup_rejects_wrong_terminal_id_and_changed_receiver(self):
+        for source in ("detail", "list", "completed"):
+            with self.subTest(source=source):
+                worker, row, _ = self.make_worker()
+                local = row["state"]["gpu_scheduler_lease"]
+                local["pod_uid"] = "original"
+                bad = dict(local, state="reclaiming", pod_uid="other")
+                if source == "detail":
+                    bad.update(lease_id="other", state="released")
+                else:
+                    worker.scheduler.list_own_leases = Mock(return_value=[bad])
+                if source == "completed":
+                    row.update(status="succeeded", phase="complete")
+                worker.scheduler.get_lease = Mock(return_value=bad)
+                worker._settle_and_release_lease = AsyncMock(return_value=True)
+                summary = await worker.reconcile_startup_leases()
+                self.assertEqual(summary["deferred"], [local["lease_id"]])
+                await worker._release_scheduler_lease(row)
+                self.assertEqual(row["state"]["gpu_scheduler_lease"], local)
+                worker._settle_and_release_lease.assert_not_awaited()
+                worker.scheduler.heartbeat.assert_not_called()
+                worker.scheduler.get_lease.return_value = dict(local, state="released")
+                self.assertEqual(await worker._drain_orphan_leases(), 1)
+                worker._settle_and_release_lease.assert_not_awaited()
 
     async def test_unconfirmed_refresh_keeps_the_original_pending_lease(self):
         worker, row, _ = self.make_worker()
