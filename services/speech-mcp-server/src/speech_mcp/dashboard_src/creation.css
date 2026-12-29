@@ -236,3 +236,7 @@ dialog.media-draft {
 .media-draft button {border-radius:7px;border:0;padding:8px 12px;color:inherit;background:color-mix(in srgb,currentColor 9%,transparent);cursor:pointer}
 .media-draft button[autofocus] {background:#34d6a2;color:#06241a}
 .media-draft button[value=cancel] {position:absolute;top:12px;right:10px;background:transparent;font-size:18px}
+#studio #scActions {display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#scSummary {margin-right:auto}
+#scCost {flex:1 0 100%;white-space:pre-line;overflow-wrap:anywhere;font-weight:600;line-height:1.6}
+#studio #scGenerate {max-width:100%;white-space:normal}

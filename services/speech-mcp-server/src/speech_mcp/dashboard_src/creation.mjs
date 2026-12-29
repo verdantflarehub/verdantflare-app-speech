@@ -223,6 +223,24 @@ function createSpeechStudio(root, sdk) {
     return lang.value === choice ||
       confirm("表演提示要求" + wanted + "，已选" + languages[lang.value] + "。确定按手动选择生成？取消可返回修改。");
   }
+  let quote, quoteEpoch = 0, quoting = false, retryQuote = false;
+  function draft() {
+    return {
+      voiceId: el("Voice").value, engine: model()?.engine, text: el("Text").value, language: el("Lang").value,
+      ...(emotionId ? { emotionId, alpha: Number(el("Alpha").value) } : { emotionText: el("Note").value })
+    };
+  }
+  function discardQuote() {
+    quoteEpoch++;
+    quote = undefined;
+    retryQuote = quoting = false;
+    el("Cost").hidden = el("CancelQuote").hidden = true;
+    el("Cost").textContent = "";
+  }
+  function editDraft() {
+    discardQuote();
+    sync();
+  }
   function sync() {
     syncLanguage();
     const m = model();
@@ -232,7 +250,10 @@ function createSpeechStudio(root, sdk) {
     el("NoteSize").textContent = Array.from(el("Note").value).length + " / 200";
     el("Summary").textContent = (languages[el("Lang").value] || "本地") + " · 1 条";
     el("Generate").disabled = busy || stale || pending || !m || !el("Lang").value || !el("Voice").value || !el("Text").value.trim() || tooLong;
-    el("Generate").textContent = pending ? "等待回执" : "生成配音";
+    if (quote && (pending || stale || quote.key !== JSON.stringify(draft()))) discardQuote();
+    el("Generate").textContent = pending ? "等待回执" : quoting ? "正在查询…" :
+      quote ? (quote.uncertain ? "接受未知费用并生成" : "确认生成") : retryQuote ? "重新查询" : "查看预计消耗";
+    el("CancelQuote").disabled = busy && !quoting;
     el("Listen").disabled = busy || !el("Voice").value;
     el("Note").disabled = Boolean(emotionId);
     el("Emotion").disabled = busy || !m?.emotion || Boolean(el("Note").value.trim());
@@ -258,6 +279,7 @@ function createSpeechStudio(root, sdk) {
     sync();
   }
   async function refreshCatalog(id) {
+    discardQuote();
     const current = epoch;
     stale = true;
     const response = await call("catalog");
@@ -517,14 +539,39 @@ function schedule() {
   el("Generate").onclick = () => {
     if (!syncLanguage(true)) return;
     const ticket = epoch;
+    const input = draft();
+    const key = JSON.stringify(input);
+    if (!quote || quote.key !== key) {
+      discardQuote();
+      const check = quoteEpoch;
+      quoting = true;
+      el("CancelQuote").hidden = false;
+      message("");
+      return run(async () => {
+        try {
+          const answer = await call("quote", input);
+          if (check !== quoteEpoch || ticket !== epoch || key !== JSON.stringify(draft())) return;
+          if (!answer?.revision || !answer.lines?.length) throw Error("INVALID_CREATION_QUOTE");
+          quote = { ...answer, key };
+          el("Cost").textContent = answer.lines.join("\n");
+          el("Cost").hidden = false;
+        } catch (err) {
+          if (check !== quoteEpoch || ticket !== epoch) return;
+          retryQuote = true;
+          el("CancelQuote").hidden = true;
+          throw err;
+        } finally {
+          if (check === quoteEpoch) quoting = false;
+        }
+      }, "无法取得报价，已保留输入。请刷新核对声线或原任务后重查。");
+    }
+    const expectedRevision = quote.revision;
+    discardQuote();
     run(async () => {
       pending = true;
       message("正在提交配音…");
       sync();
-      const receipt = await call("submit", {
-        voiceId: el("Voice").value, engine: model().engine, text: el("Text").value, language: el("Lang").value,
-        ...(emotionId ? { emotionId, alpha: Number(el("Alpha").value) } : { emotionText: el("Note").value })
-      });
+      const receipt = await call("submit", { ...input, expectedRevision });
       if (ticket !== epoch) return;
       pending = false;
       message("任务已接收，可以离开页面。");
@@ -533,12 +580,16 @@ function schedule() {
       await history(false);
     }, "未能确认提交，请点「刷新」核对任务，不要重复提交。");
   };
-  el("Text").oninput = el("Note").oninput = sync;
+  el("CancelQuote").onclick = editDraft;
+  el("Voice").onchange = editDraft;
+  el("Text").oninput = el("Note").oninput = el("Alpha").oninput = editDraft;
   el("Lang").onchange = () => {
+    discardQuote();
     manualLanguages.set(currentEngine, el("Lang").value);
     sync();
   };
   el("Engine").onchange = () => {
+    discardQuote();
     const next = model();
     if (emotionId && !next?.emotion && !confirm("新模型不支持情绪音频。暂存当前选择并切换？")) {
       el("Engine").value = currentEngine;
@@ -564,6 +615,7 @@ function schedule() {
     b.onclick = () => run(() => listen(selected, b.dataset.version));
   });
   function reload() {
+    discardQuote();
     run(async () => {
       message("");
       await refreshCatalog(el("Voice").value);
@@ -605,6 +657,7 @@ function schedule() {
       reload();
     },
     hide() {
+    discardQuote();
       if (!visible) return;
       epoch++;
       closeModels();
