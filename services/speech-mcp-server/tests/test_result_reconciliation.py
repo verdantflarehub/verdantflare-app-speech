@@ -98,7 +98,7 @@ class ResultReconciliationTest(unittest.IsolatedAsyncioTestCase):
         worker.gpu = SimpleNamespace(scale_enabled=True, replicas_for=lambda: 1, idle_seconds=0,
                                      deployment_pods=lambda: ["pod"], stop_deployment_and_wait=Mock())
         proof = {"proof_source": "receiver_guard", "token_sealed": True,
-                 "active_tasks": 0, "revoked_lease_id": lease["lease_id"]}
+                 "active_tasks": 0, "sealed_pod_uid": "pod", "consumed_fencing_token": 77, "revoked_lease_id": lease["lease_id"]}
         worker._probe_reclaim_guard = AsyncMock(return_value=None)
         for health in ({}, {"active_tasks": None}, {"active_tasks": False}, {"active_tasks": "0"},
                        {"active_tasks": 0.5}, {"active_tasks": -1}, {"active_tasks": 1}):
@@ -115,6 +115,32 @@ class ResultReconciliationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(await worker._settle_and_release_lease(bound, reclaim_proof=invalid))
                 worker.gpu.stop_deployment_and_wait.assert_not_called()
                 worker.scheduler.release.assert_not_called()
+
+    async def test_bound_release_requires_current_pod_and_fence(self):
+        worker, row, _ = self.make_worker()
+        row.update(phase="complete", status="succeeded")
+        lease = dict(row["state"]["gpu_scheduler_lease"], state="reclaiming", pod_uid="pod")
+        worker.gpu = SimpleNamespace(scale_enabled=True, replicas_for=lambda: 1,
+                                     deployment_pods=lambda: ["pod"], stop_deployment_and_wait=Mock())
+        proof = {"proof_source": "receiver_guard", "token_sealed": True, "reclaimed": True,
+                 "active_tasks": 0, "revoked_lease_id": lease["lease_id"],
+                 "sealed_pod_uid": "pod", "consumed_fencing_token": 77}
+        worker._probe_runtime_health = AsyncMock(return_value={"active_tasks": 0})
+        for change in ({"sealed_pod_uid": "other"}, {"sealed_pod_uid": None},
+                       {"consumed_fencing_token": 76}, {"consumed_fencing_token": True},
+                       {"consumed_fencing_token": None}):
+            stale = dict(proof, **change)
+            worker._probe_reclaim_guard = AsyncMock(return_value=stale)
+            self.assertFalse(await worker._settle_and_release_lease(lease, reclaim_proof=stale))
+            worker._probe_reclaim_guard.assert_awaited_once()
+        worker._probe_runtime_health.return_value = {"active_tasks": 0, "runtime_identity": {"pod_uid": "other"}}
+        self.assertFalse(await worker._settle_and_release_lease(lease, reclaim_proof=proof))
+        worker.gpu.stop_deployment_and_wait.assert_not_called()
+        worker.scheduler.release.assert_not_called()
+        worker._probe_runtime_health.return_value = {"active_tasks": 0, "runtime_identity": {"pod_uid": "pod"}}
+        worker._probe_reclaim_guard.return_value = proof
+        self.assertTrue(await worker._settle_and_release_lease(lease, reclaim_proof=stale))
+        worker.gpu.stop_deployment_and_wait.assert_called_once()
 
     async def test_deferred_release_does_not_race_idle_poll_or_archive(self):
         for first, second in (("poll", "idle"), ("archive", "poll"), ("idle", "archive")):
@@ -281,7 +307,7 @@ class ResultReconciliationTest(unittest.IsolatedAsyncioTestCase):
                 worker._probe_runtime_health = AsyncMock(return_value={"active_tasks": 0})
                 worker._probe_reclaim_guard = AsyncMock(return_value={
                     "proof_source": "receiver_guard", "token_sealed": True,
-                    "active_tasks": 0, "revoked_lease_id": lease["lease_id"],
+                    "active_tasks": 0, "sealed_pod_uid": "pod", "consumed_fencing_token": 77, "revoked_lease_id": lease["lease_id"],
                 })
                 summary = await worker.reconcile_startup_leases()
                 worker.gpu.stop_deployment_and_wait.assert_not_called()
@@ -342,7 +368,7 @@ class ResultReconciliationTest(unittest.IsolatedAsyncioTestCase):
         worker._probe_runtime_health = AsyncMock(return_value={"active_tasks": 0})
         worker._probe_reclaim_guard = AsyncMock(return_value={
             "proof_source": "receiver_guard", "token_sealed": True,
-            "active_tasks": 0, "revoked_lease_id": lease["lease_id"],
+            "active_tasks": 0, "sealed_pod_uid": "pod", "consumed_fencing_token": 77, "revoked_lease_id": lease["lease_id"],
         })
         worker._register_orphan_lease(lease, engine="cosyvoice3")
         self.assertEqual(await worker._drain_orphan_leases(), 1)

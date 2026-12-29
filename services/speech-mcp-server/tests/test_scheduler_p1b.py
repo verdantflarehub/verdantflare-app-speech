@@ -75,6 +75,10 @@ class SpeechSchedulerP1bTest(unittest.IsolatedAsyncioTestCase):
         def sched_handler(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content.decode("utf-8")) if request.content else {}
             sched_calls.append((request.method, request.url.path, body))
+            if request.method == "GET" and request.url.path.endswith("/leases"):
+                return httpx.Response(200, json={"leases": [
+                    {"lease_id": "lease-speech-99", "state": "running"},
+                ]})
             if request.url.path.endswith("/acquire"):
                 # Verify deployment has NOT been scaled to 1 before :5056 acquire AND K8s lease NOT yet acquired!
                 self.assertEqual(api.get_scale("speech-indextts2"), 0)
@@ -241,6 +245,10 @@ class SpeechSchedulerP1bTest(unittest.IsolatedAsyncioTestCase):
         def sched_handler(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content.decode("utf-8")) if request.content else {}
             sched_calls.append((request.method, request.url.path, body))
+            if request.method == "GET" and request.url.path.endswith("/leases"):
+                return httpx.Response(200, json={"leases": [
+                    {"lease_id": "lease-speech-contended", "state": "leased"},
+                ]})
             if request.url.path.endswith("/acquire"):
                 return httpx.Response(
                     200,

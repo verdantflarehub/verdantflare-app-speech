@@ -113,7 +113,7 @@ def _reports_no_active_tasks(report: object) -> bool:
     return type(count) is int and count == 0
 
 
-def _is_sealed_reclaim_proof(proof: object, lease_id: str) -> bool:
+def _is_sealed_reclaim_proof(proof: object, lease: dict) -> bool:
     if not isinstance(proof, dict):
         return False
     if proof.get("proof_source") != "receiver_guard":
@@ -122,7 +122,18 @@ def _is_sealed_reclaim_proof(proof: object, lease_id: str) -> bool:
         return False
     if not _reports_no_active_tasks(proof):
         return False
-    if str(proof.get("revoked_lease_id") or "").strip() != str(lease_id).strip():
+    if str(proof.get("revoked_lease_id") or "").strip() != str(lease["lease_id"]).strip():
+        return False
+    pod = lease.get("pod_uid")
+    if not isinstance(pod, str) or not pod or pod.startswith("unknown-") or proof.get("sealed_pod_uid") != pod:
+        return False
+    token = lease.get("fencing_token")
+    if type(token) is not int or token <= 0:
+        return False
+    # Match Station's warm-settlement fence check before touching replicas.
+    if not any(type(value) is int and value >= token for value in (
+        proof.get("consumed_fencing_token"), proof.get("revoked_fencing_token")
+    )):
         return False
     procs = proof.get("resident_procs")
     if procs is not None:
@@ -131,8 +142,8 @@ def _is_sealed_reclaim_proof(proof: object, lease_id: str) -> bool:
     return True
 
 
-def _is_complete_warm_proof(proof: object, lease_id: str) -> bool:
-    return _is_sealed_reclaim_proof(proof, lease_id) and isinstance(proof, dict) and proof.get("reclaimed") is True
+def _is_complete_warm_proof(proof: object, lease: dict) -> bool:
+    return _is_sealed_reclaim_proof(proof, lease) and isinstance(proof, dict) and proof.get("reclaimed") is True
 
 
 def _has_custom_attr(obj: object, attr: str) -> bool:
@@ -1277,8 +1288,11 @@ class Worker:
                 log.warning("speech_scheduler_lease_release_failed lease_id=%s", lid)
                 return False
 
+        if ident.get("pod_uid") != lease["pod_uid"]:
+            return False
+
         if not self._scale_enabled():
-            if not _is_complete_warm_proof(proof, lid):
+            if not _is_complete_warm_proof(proof, lease):
                 with contextlib.suppress(Exception):
                     fetched = await self._probe_reclaim_guard(
                         lid,
@@ -1290,7 +1304,7 @@ class Worker:
                     )
                     if isinstance(fetched, dict):
                         proof = fetched
-            if _is_complete_warm_proof(proof, lid):
+            if _is_complete_warm_proof(proof, lease):
                 reclaim_mode = "warm_idle_settled"
                 worker_settled = True
                 send_proof = proof
@@ -1354,11 +1368,12 @@ class Worker:
         if not _reports_no_active_tasks(health):
             log.info("speech_scale_down_blocked_active_runtime_queue lease_id=%s", lid)
             return False
-        if isinstance(health.get("runtime_identity"), dict) and not ident.get("pod_uid"):
-            ident.update(health["runtime_identity"])
+        runtime_identity = health.get("runtime_identity")
+        if isinstance(runtime_identity, dict) and runtime_identity.get("pod_uid") != lease["pod_uid"]:
+            return False
 
         # Precondition (c): guard reclaim_proof has sealed token (HTTP 200 or 409)
-        if not _is_sealed_reclaim_proof(proof, lid):
+        if not _is_sealed_reclaim_proof(proof, lease):
             with contextlib.suppress(Exception):
                 fetched = await self._probe_reclaim_guard(
                     lid,
@@ -1370,13 +1385,13 @@ class Worker:
                 )
                 if isinstance(fetched, dict):
                     proof = fetched
-        if not _is_sealed_reclaim_proof(proof, lid):
+        if not _is_sealed_reclaim_proof(proof, lease):
             log.info("speech_scale_down_blocked_unsealed_reclaim_proof lease_id=%s", lid)
             return False
 
         # Precondition (a): if another local Speech task/lease is active, keep warm at replicas=1
         if other_local or other_leases:
-            if _is_complete_warm_proof(proof, lid):
+            if _is_complete_warm_proof(proof, lease):
                 try:
                     await asyncio.to_thread(
                         self._call_scheduler_release_sync,

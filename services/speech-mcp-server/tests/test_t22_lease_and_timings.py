@@ -176,6 +176,7 @@ class SpeechT22LeaseAndTimingsTest(unittest.IsolatedAsyncioTestCase):
                             "active_tasks": 0,
                             "proof_source": "receiver_guard",
                             "token_sealed": True,
+                            "sealed_pod_uid": "pod-loading-1",
                             "revoked_lease_id": "lease-early-bind",
                             "consumed_fencing_token": 55,
                         },
@@ -340,6 +341,7 @@ class SpeechT22LeaseAndTimingsTest(unittest.IsolatedAsyncioTestCase):
                             "active_tasks": 0,
                             "proof_source": "receiver_guard",
                             "token_sealed": True,
+                            "sealed_pod_uid": "pod-1",
                             "revoked_lease_id": body["lease_id"],
                             "consumed_fencing_token": body["fencing_token"],
                         },
@@ -490,6 +492,7 @@ class SpeechT22LeaseAndTimingsTest(unittest.IsolatedAsyncioTestCase):
                             "active_tasks": rt_state["active_tasks"],
                             "proof_source": "receiver_guard",
                             "token_sealed": rt_state["token_sealed"],
+                            "sealed_pod_uid": "pod-2",
                             "revoked_lease_id": body["lease_id"],
                             "consumed_fencing_token": body["fencing_token"],
                             "resident_procs": [
@@ -847,6 +850,8 @@ class SpeechT22LeaseAndTimingsTest(unittest.IsolatedAsyncioTestCase):
                                 "token_sealed": True,
                                 "reclaimed": True,
                                 "active_tasks": 0,
+                                "sealed_pod_uid": "pod-u1",
+                                "consumed_fencing_token": 77,
                                 "revoked_lease_id": "lease-reclaim-1",
                                 "resident_procs": [{"pid": 100, "starttime_ticks": 200}],
                             }
