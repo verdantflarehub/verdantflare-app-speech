@@ -551,10 +551,12 @@ function schedule() {
         try {
           const answer = await call("quote", input);
           if (check !== quoteEpoch || ticket !== epoch || key !== JSON.stringify(draft())) return;
-          if (!answer?.revision || !answer.lines?.length) throw Error("INVALID_CREATION_QUOTE");
-          quote = { ...answer, key };
+          if (typeof answer?.revision !== "string" || !answer.revision.trim() ||
+              typeof answer.uncertain !== "boolean" || !Array.isArray(answer.lines) || !answer.lines.length ||
+              answer.lines.some(line => typeof line !== "string" || !line.trim())) throw Error("INVALID_CREATION_QUOTE");
           el("Cost").textContent = answer.lines.join("\n");
           el("Cost").hidden = false;
+          quote = { revision: answer.revision, uncertain: answer.uncertain, key };
         } catch (err) {
           if (check !== quoteEpoch || ticket !== epoch) return;
           retryQuote = true;
