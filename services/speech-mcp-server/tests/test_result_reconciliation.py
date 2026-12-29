@@ -211,6 +211,37 @@ class ResultReconciliationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await worker._drain_orphan_leases(), 1)
                 worker._settle_and_release_lease.assert_not_awaited()
 
+    async def test_shared_receiver_does_not_transfer_a_pending_release(self):
+        worker, row, _ = self.make_worker()
+        lease = row["state"]["gpu_scheduler_lease"]
+        lease.update(pod_uid="shared", holder_task_id=row["task_id"], state="reclaiming")
+        other = dict(lease, holder_task_id="other-task")
+        worker.scheduler.list_own_leases = Mock(return_value=[other])
+        worker.scheduler.get_lease = Mock(return_value=other)
+        worker._settle_and_release_lease = AsyncMock(return_value=True)
+        summary = await worker.reconcile_startup_leases()
+        self.assertEqual(summary["deferred"], [lease["lease_id"]])
+        for patch_fields in ({"holder_task_id": "other-task", "state": "released"},
+                             {"holder_task_id": ""}, {"fencing_token": 78}):
+            worker.scheduler.get_lease.return_value = dict(lease, **patch_fields)
+            self.assertEqual(await worker._drain_orphan_leases(), 0)
+            worker._settle_and_release_lease.assert_not_awaited()
+        worker.scheduler.get_lease.return_value = dict(lease, version=5)
+        self.assertEqual(await worker._drain_orphan_leases(), 1)
+        worker._settle_and_release_lease.assert_awaited_once()
+
+    def test_version_conflict_does_not_release_another_task_on_the_same_pod(self):
+        worker, row, _ = self.make_worker()
+        lease = dict(row["state"]["gpu_scheduler_lease"], pod_uid="shared", holder_task_id=row["task_id"])
+        worker.scheduler.release.side_effect = SchedulerError("conflict", status_code=409)
+        for fields in ({"holder_task_id": "other-task"}, {"fencing_token": 78}, {"lease_id": "other"}):
+            worker.scheduler.release.reset_mock()
+            worker.scheduler.get_lease = Mock(return_value=dict(lease, version=4, **fields))
+            with self.assertRaises(SchedulerError):
+                worker._call_scheduler_release_sync(lease, reclaim_proof=None, target_identity=None,
+                                                    reason="test", worker_settled=True, reclaim_mode="")
+            worker.scheduler.release.assert_called_once()
+
     async def test_unconfirmed_refresh_keeps_the_original_pending_lease(self):
         worker, row, _ = self.make_worker()
         lease = row["state"]["gpu_scheduler_lease"]

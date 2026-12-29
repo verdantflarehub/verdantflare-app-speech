@@ -82,8 +82,22 @@ def _has_concrete_identity(ident: object) -> bool:
     return True
 
 
-def _matches_lease_snapshot(snapshot, lid, lease, identity) -> bool:
+def _matches_lease_snapshot(snapshot, lid, lease, identity, task_id="") -> bool:
     if not isinstance(snapshot, dict) or snapshot.get("lease_id") != lid:
+        return False
+    # Two finished tasks may share a warm Pod. A version refresh cannot
+    # transfer the task or replace a granted fencing token.
+    holder = lease.get("holder_task_id")
+    if holder and task_id and holder != task_id:
+        return False
+    if holder or "holder_task_id" in snapshot:
+        expected = task_id or holder
+        if expected and snapshot.get("holder_task_id") != expected:
+            return False
+    token = lease.get("fencing_token")
+    if lease.get("pod_uid") and token and (
+        type(snapshot.get("fencing_token")) is not int or snapshot["fencing_token"] != token
+    ):
         return False
     state = str(snapshot.get("state") or "").strip().lower()
     if state in {"released", "expired"}:
@@ -313,7 +327,7 @@ class Worker:
                 live = lease
 
             # Keep the durable binding until the scheduler confirms this exact receiver.
-            matched = _matches_lease_snapshot(live, lid, lease, identity)
+            matched = _matches_lease_snapshot(live, lid, lease, identity, row.get("task_id"))
             if is_active_task and matched:
                 lstate = str(live["state"]).strip().lower()
                 if lstate in {"released", "expired"}:
@@ -458,7 +472,7 @@ class Worker:
                 info["requires_refresh"] = True
                 try:
                     fetched = await asyncio.to_thread(self.scheduler.get_lease, lid)
-                    if not _matches_lease_snapshot(fetched, lid, live_lease, info["target_identity"]):
+                    if not _matches_lease_snapshot(fetched, lid, live_lease, info["target_identity"], info["task_id"]):
                         return False
                     live_lease = fetched
                     info["requires_refresh"] = False
@@ -1175,6 +1189,8 @@ class Worker:
             if exc.status_code != 409 or not hasattr(self.scheduler, "get_lease"):
                 raise
             latest = self.scheduler.get_lease(lid)
+            if not _matches_lease_snapshot(latest, lid, lease, target_identity or {}):
+                raise
             if str(latest.get("state") or "").strip().lower() in {"released", "expired"}:
                 return
             self.scheduler.release(
